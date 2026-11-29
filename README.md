@@ -1,0 +1,325 @@
+# smart-retrieval
+
+Semantic retrieval for any memory store — embeddings + rerank over candidate lists you already have, with a zero-dependency fallback. Ships working against Engram; the provider is a setting, not a requirement.
+
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+[![Zero required deps](https://img.shields.io/badge/deps-zero-green.svg)](pyproject.toml)
+[![Optional NaN provider](https://img.shields.io/badge/provider-nan-orange.svg)](https://nan.builders)
+[![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](tests/)
+
+## Why
+
+Engram's keyword search misses semantic connections: "proveedor inference" won't find "configurar modelo NaN".
+NaN's `qwen3-embedding` + rerank endpoints are **free and unmetered** — but need data.
+This module bridges the gap: it layers on top of keyword results, scores them semantically, and re-ranks.
+It never replaces Engram — it enhances it surgically, only where keyword falls short.
+
+## Features
+
+| Method | Signature | Yields |
+|---|---|---|
+| `smart_search` | `smart_search(query, keyword_results=None, top_k=10)` | your candidates reordered, each with `id`, `title`, `content`, `keyword_score`, `semantic_score`, `rerank_score`, `hybrid_score`, `provider`, `tier` |
+| `find_related` | `find_related(obs_id, content=None, corpus=None, top_k=5)` | `[{"id", "title", "similarity"}, ...]` sorted by semantic closeness |
+
+`tier` is `smart` (hybrid ≥ 0.6), `soft` (≥ 0.3), `weak`, or `keyword` when running on the fallback.
+
+Graceful degradation to keyword-only results when NaN is unavailable — no errors, no crashes.
+
+## How it fits together
+
+Engram owns the memories; this module owns the ranking. Nothing is duplicated: the pieces below are separate
+files with separate tests, and the plugin only decides how the capability is reached.
+
+```mermaid
+flowchart LR
+    Q([agent query]) --> SS{smart_search}
+    SS -->|candidates passed in| CAND[mem_search results]
+    SS -->|nothing passed in| DB[(Engram store<br/>~/.engram/engram.db<br/>read-only)]
+    DB --> CAND
+    CAND --> STORE[EmbeddingStore<br/>content-hash cache<br/>corpus embedded once]
+    STORE --> COS[cosine query vs docs]
+    STORE --> RRK[rerank top-N<br/>default 20]
+    COS --> FUSE[Fusion<br/>weighted · rrf · gated]
+    RRK --> FUSE
+    FUSE --> TIER[Tiering<br/>per-query z-score + margin]
+    TIER --> OUT([ranked results<br/>smart · soft · weak])
+
+    subgraph fallback [never fails]
+        KW[KeywordProvider<br/>pure stdlib, 0.1 ms]
+    end
+    SS -.->|no key, no network,<br/>or any provider error| KW
+    KW --> OUT
+```
+
+Measured effect of that ranking step, same candidate pool and same queries (75 queries, 70 memories):
+
+```mermaid
+flowchart LR
+    A["paraphrase recall@5<br/>keyword 0.040"] -->|"+0.80"| B["0.840"]
+    C["overall recall@1<br/>keyword 0.420"] -->|"+0.240 ± 0.097"| D["0.660"]
+    E["Engram alone<br/>0.433 recall@1"] -->|"+0.067 with our pipeline"| F["0.500"]
+    style A fill:#3f1d1d,stroke:#b91c1c,color:#fecaca
+    style B fill:#14321f,stroke:#16a34a,color:#bbf7d0
+    style C fill:#3f1d1d,stroke:#b91c1c,color:#fecaca
+    style D fill:#14321f,stroke:#16a34a,color:#bbf7d0
+    style E fill:#3f2f14,stroke:#d97706,color:#fde68a
+    style F fill:#14321f,stroke:#16a34a,color:#bbf7d0
+```
+
+Read that second diagram as *what changes*, not as a ranking of parts. Each route improves on the one before it
+for a different job, and every one of them is shipped and selectable. Where a route stops improving is the useful
+part: a reranker stacked on Engram's first stage can only order what Engram returned, and Engram reaches a
+target for 72% of queries — so with a small corpus the route that ranks everything gives the agent more to work
+with. Details in [Benchmarks](#benchmarks).
+
+## What this improves, and what it opens
+
+**The improvement in one line:** you can ask by meaning instead of by keyword, so the memories that share no
+words with your question stop being invisible.
+
+| You ask | Engram / keyword finds | With this module |
+| :--- | :--- | :--- |
+| "how do I wire up the credentials for the semantic service" | nothing — no word in common | the memory about setting `NAN_API_KEY` |
+| "keep several lines of work alive without disturbing the checkout" | nothing | the memory about `git worktree` |
+| "git worktree management" | already correct | still correct, with better neighbours |
+
+Measured on 75 queries: paraphrase recall@5 goes from **0.040 to 0.840**, overall recall@1 from **0.420 to
+0.660**, and the lexical class does not regress. Numbers, intervals and caveats are in [Benchmarks](#benchmarks).
+
+### The paths this opens
+
+- **Ask the question you actually have**, in your own words and in either language, instead of guessing the
+  words the note used.
+- **`find_related(id)` is a capability Engram does not have.** Point it at a memory you are reading and it
+  surfaces the ones you forgot you wrote.
+- **Swap any part, keep the rest.** Provider (NaN / OpenAI-compatible / keyword), fusion (weighted / RRF /
+  gated), rerank depth, cache location. They are separate files with separate tests, not one monolith.
+- **Measure your own corpus.** `bench/` runs an ablation in one command against Engram's own engine, so "is this
+  worth it for my memories" is a question with a number instead of an opinion.
+- **Enable it however you work.** A Pi plugin with `enabled` and `transport` flags, a plain MCP server, or the
+  library imported directly. Zero required dependencies on every route.
+- **Not locked to one vendor.** NaN is the default because its embeddings and rerank are unmetered, but any
+  OpenAI-compatible endpoint works.
+- **A place to land later.** Engram's schema already reserves `observations.embedding`; when its own vector
+  search ships, these pieces plug into that column instead of a side cache.
+
+### What it deliberately does not do
+
+No vector database, no ANN index, no daemon, no required dependency. At tens of thousands of memories a linear
+cosine scan is exact and fast enough, and adding infrastructure would trade a 0.1 ms fallback for a service to
+operate. For the same reason it does not replace Engram: Engram keeps the memories, this only reorders the
+candidates it is given.
+
+## Install
+
+```bash
+cd jai_nan_engram_lego        # this repository
+pip install -e .              # core module — the keyword fallback needs nothing else
+pip install -e ".[nan]"       # optional: the openai SDK, only if you want OpenAIProvider
+pip install -e ".[dev]"       # optional: pytest, to run the suite
+```
+
+No mandatory dependencies. The fallback path is pure standard library.
+
+## Quick start
+
+```python
+from smart_retrieval import SmartRetrieval
+
+retriever = SmartRetrieval()          # NaN if NAN_API_KEY is set, else keyword — no network on construction
+
+# 1. Rank candidates you already have (from Engram or anywhere else).
+results = retriever.smart_search(
+    "como configurar modelo NaN",
+    keyword_results=mem_search("como configurar modelo NaN"),   # your Engram call
+    top_k=10,
+)
+for r in results:
+    print(r["tier"], round(r["hybrid_score"], 3), r["title"])
+
+# 2. Discover memories related to one you are reading.
+obs = mem_get_observation(42)
+related = retriever.find_related(42, content=obs["content"], corpus=my_corpus, top_k=5)
+```
+
+`smart_search` reorders candidates you supply — it never fetches documents itself; with no `keyword_results`
+it returns `[]` by design. `find_related` with no `content` returns `[]`: no content, no work, no error.
+
+To skip Engram plumbing entirely, `EngramSource` reads `~/.engram/engram.db` read-only:
+
+```python
+from sources import EngramSource
+candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB is absent or unreadable
+```
+
+## Settings
+
+| Env variable | Default | Meaning |
+|---|---|---|
+| `NAN_API_KEY` | unset | NaN key (`sk-…`). Without it the module runs on the keyword fallback |
+| `NAN_BASE_URL` | `https://api.nan.builders/v1` | NaN OpenAI-compatible base URL |
+| `NAN_EMBED_MODEL` | `qwen3-embedding` | embeddings model (4096 dims, unmetered) |
+| `NAN_RERANK_MODEL` | `rerank` | rerank model (Qwen3-Reranker-8B, unmetered) |
+| `NAN_TIMEOUT` | `30` | per-request timeout, seconds |
+| `NAN_MAX_RETRIES` | `2` | bounded retries on 429 / 5xx, honouring `Retry-After` |
+| `NAN_MAX_RETRY_WAIT` | `5` | cap, seconds, on a single retry wait |
+| `OPENAI_API_KEY` | unset | any OpenAI-compatible provider |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAIProvider base URL |
+| `OPENAI_EMBED_MODEL` | `text-embedding-3-small` | OpenAIProvider embeddings model |
+| `OPENAI_TIMEOUT` | `30` | OpenAIProvider per-request timeout |
+
+> NaN's embeddings and rerank consume **zero credits** (unmetered) — the semantic layer is free to run.
+
+### Loading the key from the OS keychain
+
+```bash
+export NAN_API_KEY="$(security find-generic-password -s NAN_KEY -w)"
+```
+
+The module only ever reads `NAN_API_KEY`; it never touches the keychain itself. A timeout is always set,
+because a hang is not graceful degradation.
+
+## Graceful degradation
+
+| Situation | `smart_search` | `find_related` |
+|---|---|---|
+| NaN available | candidates reordered by fusion, tiers from the score distribution | related memories with similarity |
+| NaN unavailable | keyword order, `tier="keyword"`, no network | `[]` — task deferred, no error |
+| provider errors / 429 after retries | keyword order plus `degraded_reason`; the full result contract still holds | `[]` |
+| no candidates / no content | `[]` | `[]` |
+
+`.stats()` reports `total_calls`, `degraded_count` and `degradation_rate`, so silence is measurable.
+
+## Benchmarks
+
+Measured, not claimed. `bench/` is an in-repo lab: 70 Engram-style memories and **75 queries** (25 lexical /
+25 paraphrase / 25 conceptual). Every arm ranks **the same candidate pool** with the same inputs, so the setup
+cannot decide the outcome. Regenerate everything with one command:
+
+```bash
+export NAN_API_KEY="$(security find-generic-password -s NAN_KEY -w)"   # optional
+python3 bench/run_benchmark.py        # full run: publishes the evidence below
+python3 bench/make_charts.py          # rebuilds the SVGs from bench/results/summary.json
+python3 bench/audit_queries.py        # proves paraphrases share no content word
+```
+
+![Retrieval ablation](bench/results/ablation.svg)
+
+### What each piece is for
+
+No piece here replaces another. Engram is a good first stage, the lexical fallback is instant and never fails, and
+embeddings add the meaning that neither has. This table exists to answer one operational question — **which
+combination should the agent use for the query in front of it?** — not to crown one.
+
+Same 75 queries, same candidate pool, so the only difference is the route:
+
+| Route | recall@1 | recall@5 | recall@10 | MRR@10 | nDCG@5 | Reach for it when |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `keyword` — stdlib fallback | 0.420 | 0.560 | 0.620 | 0.575 | 0.530 | latency matters more than recall, or no key is available |
+| `engram` — Engram's own FTS5 | 0.433 | 0.587 | 0.640 | 0.603 | 0.555 | you want Engram's ranking untouched |
+| `engram+vectors` — Engram recall, embeddings re-rank | 0.453 | 0.607 | 0.653 | 0.626 | 0.578 | a cheap boost without paying for rerank |
+| `engram+pipeline` — Engram recall, full pipeline | 0.500 | 0.633 | 0.660 | 0.669 | 0.614 | you must keep Engram as the first stage |
+| `semantic` — embeddings rank the whole corpus | 0.660 | 0.840 | 0.920 | 0.852 | 0.798 | recall matters and the corpus fits in memory |
+
+Paired bootstrap of the semantic route against the lexical fallback, 10,000 resamples, 95% CI — every interval
+excludes zero, so the gain is not a sampling accident: **recall@1 +0.240 ± 0.097**, recall@5 +0.281 ± 0.107,
+nDCG@5 +0.269 ± 0.095.
+
+**The one number that decides the route.** Engram's first stage puts at least one relevant memory in its top 40
+for **72%** of queries (recall@40 0.667). Any reranker stacked on top inherits that ceiling — not because it
+ranks badly, but because it cannot promote what was never returned. So the practical rule is:
+
+- corpus fits in memory, and recall is the goal → let embeddings rank everything;
+- corpus is large, or Engram is the system of record → let Engram recall, and let the pipeline order what it
+  returns, knowing 28% of targets are out of reach before ranking starts.
+
+Neither rule is a win for a component. Both routes are shipped, and which one runs is a setting.
+
+### Where it helps, and where it does not
+
+**recall@5 by query class** (the same runs as above):
+
+| Class | keyword | Engram | Engram + pipeline | ours (full corpus) |
+| :--- | ---: | ---: | ---: | ---: |
+| lexical | 0.980 | 0.980 | 0.980 | **1.000** |
+| **paraphrase** | 0.040 | 0.120 | 0.200 | **0.840** |
+| conceptual | 0.660 | 0.660 | **0.720** | 0.680 |
+
+Queries that share no content word with their target go from **4% to 84% recall@5**. Lexical is untouched.
+Conceptual is a wash, and we say so: across five runs it has landed anywhere from 0.44 to 0.72, so no stable
+claim is made in either direction.
+
+### Which fusion, and when
+
+Every strategy is selectable (`--fusion`, or the `fusion` setting) so the choice can be made per deployment
+rather than argued:
+
+| Fusion | recall@1 | recall@5 | recall@10 | Shape of the job |
+| :--- | ---: | ---: | ---: | :--- |
+| weighted (default) | 0.600 | 0.787 | 0.860 | you trust both scores and want the top of the list right |
+| rrf (k=60) | 0.473 | 0.647 | **0.887** | you read a wide window and only need the target somewhere near the top |
+| gated | 0.460 | 0.607 | 0.707 | kept because it was measured; it did not pay off here |
+| keyword only (`--fusion keyword`) | 0.420 | 0.560 | 0.620 | no semantic provider at all |
+
+Rank fusion (`rrf`) is the mainstream default in the literature; here it gives up the headline metrics and
+takes recall@10 instead. That is not a verdict against it: it ignores score magnitudes, and at this corpus size the
+magnitudes carry signal. On a corpus where the scores are poorly calibrated, the rank-based route is the
+sensible one — which is exactly why it stayed in the box.
+
+**Two corrections kept on the record.** An earlier build published RRF at 0.073 and called it catastrophic — that
+number was a bug in our rerank window, not in RRF, and the claim is retracted. The same bug had the keyword
+fallback returning candidates in arrival order instead of ranked; that one cost ~0.4 recall@1. Both now have
+regression tests.
+
+### Read the numbers with their error bars
+
+- **Run-to-run variance is real.** The ranking depends on a remote reranker, so repeated identical runs of the
+  `semantic` arm gave recall@1 of 0.627, 0.640, 0.647, 0.653 and 0.660. The bootstrap interval covers query
+  sampling, **not** re-run variance; the figures above are one run, and per-class numbers move more than the
+  aggregates.
+- **Latency.** p50 ≈ 1.0 s for any semantic arm, p95 up to ~11 s under load (the provider retries 429/5xx rather
+  than silently degrading, which is what inflates the tail). The embedding side is cached by content hash so a
+  warm query never re-embeds the corpus; the `keyword` and `engram` arms cost under a millisecond.
+- **Scope.** 70 synthetic-but-realistic memories, 75 queries, one machine, one language pair, ground truth
+  authored by the same person who wrote the corpus. Treat it as a proof of the mechanism, not a leaderboard.
+- **A first-stage filter can only lose at this size.** With 70 memories, "Engram's top-k unioned with our
+  full-corpus ranking" is just the full corpus, so the union arm is degenerate and is deliberately absent.
+  Filtering would earn its place only when the corpus is much larger than the rerank window; at 70 documents
+  the honest configuration is Engram as the store and our vectors ranking all of it.
+- **Ground truth is extended, not hidden.** `bench/results/latest.md` lists pooled ids that either arm retrieved
+  and nobody judged, so the next round can extend the labels instead of scoring discoveries as misses.
+
+## Design
+
+Small composable pieces, each independently testable:
+
+| Piece | File | What it does |
+| :--- | :--- | :--- |
+| `SmartRetrieval` | `src/smart_retrieval.py` | public API; wires the pieces below |
+| `Provider` | `src/providers.py` | `embed()` / `rerank()` / `is_available()` / `name()`; NaN, Keyword, OpenAI |
+| `EmbeddingStore` | `src/stores.py` | content-hash vector cache; a warm store never re-embeds |
+| `Fusion` | `src/fusion.py` | `WeightedFusion` (default), `RRFFusion`, `GatedFusion` |
+| Tiering | `src/tiering.py` | `smart`/`soft`/`weak` from the per-query score distribution |
+| `MemoryFactors` | `src/memory.py` | optional recency decay and trust weighting |
+| `EngramSource` | `src/sources.py` | read-only access to `~/.engram/engram.db` |
+| MCP server | `tools/smart_retrieval_mcp.py` | stdio server exposing both tools to Pi / Gentle Shell |
+
+Deliberate non-goals, so the shape stays a library and not a platform: **no vector database, no ANN index, no
+daemon, no required dependency**. At 70–10 000 memories a linear cosine scan is exact and fast enough, and the
+`openai` SDK is optional because the fallback is pure standard library.
+
+`SMART_THRESHOLD` / `SOFT_THRESHOLD` still exist as constructor arguments so existing callers keep working, but
+they are **deprecated and unused**: a fixed absolute cut is exactly the failure mode the per-query tiering
+replaced. Setting them changes nothing.
+
+## Tests
+
+```bash
+python -m pytest -q
+```
+
+Tests pass with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

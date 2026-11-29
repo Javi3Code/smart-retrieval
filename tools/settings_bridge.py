@@ -1,0 +1,174 @@
+import json
+import os
+import sys
+from typing import Any, Dict, List, Optional, Union
+
+# Mapping of setting keys to environment variable names
+# This is the single source of truth for the bridge.
+MAPPING = {
+    "provider": "NAN_PROVIDER",
+    "fusion": "NAN_FUSION",
+    "rerankDepth": "NAN_RERANK_DEPTH",
+    "topK": "NAN_TOP_K",
+    "cachePath": "NAN_CACHE_PATH",
+    "engramDb": "NAN_ENGRAM_DB",
+    "useEngramCandidates": "NAN_USE_ENGRAM_CANDIDATES",
+    "timeoutSeconds": "NAN_TIMEOUT",
+    "maxRetries": "NAN_MAX_RETRIES",
+}
+
+# Schema for validation
+SCHEMA = {
+    "provider": {"type": "string", "enum": ["auto", "nan", "keyword", "openai"]},
+    "fusion": {"type": "string", "enum": ["weighted", "rrf", "gated"]},
+    "rerankDepth": {"type": "integer", "min": 1},
+    "topK": {"type": "integer", "min": 1},
+    "cachePath": {"type": "string", "nullable": True},
+    "engramDb": {"type": "string", "nullable": True},
+    "useEngramCandidates": {"type": "boolean"},
+    "timeoutSeconds": {"type": "integer", "min": 1},
+    "maxRetries": {"type": "integer", "min": 0},
+    "reviewMode": {"type": "boolean", "nullable": True},
+    # Plugin-level switches: they decide HOW the capability is registered, so
+    # they intentionally have no environment mapping.
+    "enabled": {"type": "boolean"},
+    "repoRoot": {"type": "string", "nullable": True},
+    "transport": {"type": "string", "enum": ["native", "mcp"]},
+}
+
+# A key belongs in the environment, never in a repo-adjacent settings file.
+FORBIDDEN_KEYS = {"apiKey", "apikey", "api_key", "NAN_API_KEY", "token", "secret"}
+
+
+def validate_setting(key: str, value: Any) -> None:
+    if key in FORBIDDEN_KEYS:
+        raise ValueError(
+            f"Setting '{key}' is not allowed in the settings file. "
+            "Put the key in the environment as NAN_API_KEY instead."
+        )
+    if key not in SCHEMA:
+        raise ValueError(
+            f"Unknown setting '{key}'. Known keys: {', '.join(sorted(SCHEMA))}"
+        )
+    if key not in SCHEMA:
+        # If it's not in schema, we allow it but it won't be mapped to an env var
+        # Unless it's reviewMode which we handle specially.
+        return
+
+    spec = SCHEMA[key]
+    expected_type = spec["type"]
+    
+    # Nullability check
+    if value is None:
+        if spec.get("nullable"):
+            return
+        else:
+            raise ValueError(f"Setting '{key}' cannot be null")
+
+    # Type check
+    if expected_type == "string" and not isinstance(value, str):
+        raise ValueError(f"Setting '{key}' must be a string, got {type(value).__name__}")
+    if expected_type == "integer" and not isinstance(value, int):
+        raise ValueError(f"Setting '{key}' must be an integer, got {type(value).__name__}")
+    if expected_type == "boolean" and not isinstance(value, bool):
+        raise ValueError(f"Setting '{key}' must be a boolean, got {type(value).__name__}")
+
+    # Enum check
+    if "enum" in spec and value not in spec["enum"]:
+        raise ValueError(f"Setting '{key}' has invalid value '{value}'. Expected one of: {spec['enum']}")
+
+    # Min check
+    if "min" in spec and value < spec["min"]:
+        raise ValueError(f"Setting '{key}' must be at least {spec['min']}, got {value}")
+
+def _apply_env(settings: dict) -> None:
+    """Settings are the single source of truth; env is how the modules see them."""
+    for key, env_var in MAPPING.items():
+        value = settings.get(key)
+        if value is None:
+            continue
+        os.environ[env_var] = str(value).lower() if isinstance(value, bool) else str(value)
+
+
+def _call(settings: dict, tool: str, args_json: str) -> int:
+    """One-shot invocation used by the native Pi tools.
+
+    Deliberately reuses the same builder the MCP server uses, so the native and
+    MCP transports cannot drift apart.
+    """
+    _apply_env(settings)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import smart_retrieval_mcp as mcp
+
+    args = json.loads(args_json) if args_json else {}
+    retriever = mcp.get_smart_retrieval()
+    if tool == "smart_search":
+        result = retriever.smart_search(
+            args.get("query", ""),
+            keyword_results=args.get("keyword_results"),
+            top_k=args.get("top_k"),
+        )
+    elif tool == "find_related":
+        result = retriever.find_related(
+            args["obs_id"],
+            content=args.get("content"),
+            corpus=args.get("corpus"),
+            top_k=args.get("top_k"),
+        )
+    else:
+        sys.stderr.write(f"unknown tool {tool!r}; expected smart_search | find_related\n")
+        return 2
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.stderr.write(
+            "Usage: settings_bridge.py <settings.json> [--call smart_search|find_related --args '<json>']\n"
+        )
+        sys.exit(1)
+
+    settings_path = sys.argv[1]
+    if not os.path.exists(settings_path):
+        sys.stderr.write(f"Error: Settings file not found: {settings_path}\n")
+        sys.exit(1)
+
+    try:
+        with open(settings_path, "r", encoding="utf-8") as f:
+            settings = json.load(f)
+    except Exception as e:
+        sys.stderr.write(f"Error: Failed to parse JSON: {str(e)}\n")
+        sys.exit(1)
+
+    # 1. Validate all settings
+    for key, value in settings.items():
+        try:
+            validate_setting(key, value)
+        except ValueError as e:
+            sys.stderr.write(f"Validation Error: {str(e)}\n")
+            sys.exit(1)
+
+    if "--call" in sys.argv:
+        tool = sys.argv[sys.argv.index("--call") + 1]
+        args_json = ""
+        if "--args" in sys.argv:
+            args_json = sys.argv[sys.argv.index("--args") + 1]
+        sys.exit(_call(settings, tool, args_json))
+
+    # 2. Generate the environment mapping
+    for key, env_var in MAPPING.items():
+        if key in settings:
+            value = settings[key]
+            if value is None:
+                continue
+            
+            if isinstance(value, bool):
+                value_str = str(value).lower()
+            else:
+                value_str = str(value)
+            
+            print(f"{env_var}={value_str}")
+
+if __name__ == "__main__":
+    main()

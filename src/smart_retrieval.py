@@ -1,0 +1,283 @@
+"""
+Smart retrieval — surgical enhancement of Engram memory search.
+"""
+
+import math
+from typing import Any, Dict, List, Optional
+
+from providers import Provider, NaNProvider, KeywordProvider, OpenAIProvider
+from stores import EmbeddingStore
+from fusion import RRFFusion, WeightedFusion
+from tiering import tiers
+from memory import MemoryFactors
+from sources import EngramSource
+
+__all__ = ["SmartRetrieval", "NaNProvider", "KeywordProvider", "OpenAIProvider", "Provider"]
+
+
+class SmartRetrieval:
+    """
+    Main class. Two components: smart_search and find_related.
+    
+    Uses embeddings and reranking to enhance keyword search results.
+    Provides graceful fallback to KeywordProvider if semantic provider is unavailable.
+    """
+
+    def __init__(
+        self, 
+        provider: Optional[Provider] = None,
+        fusion: Optional[Any] = None,
+        store: Optional[EmbeddingStore] = None,
+        rerank_depth: int = 20,
+        top_k: int = 10,
+        memory_factors: Optional[MemoryFactors] = None,
+        smart_threshold: float = 0.6,
+        soft_threshold: float = 0.3
+    ):
+        """
+        Args:
+            provider: Provider instance. If None, tries NaNProvider first,
+                     falls back to KeywordProvider automatically.
+            fusion: Fusion strategy. Defaults to WeightedFusion (0.6 cosine + 0.4 rerank).
+                RRF is available and measured, but it lost badly on this corpus
+                (recall@1 0.073 vs 0.507): it discards the score magnitudes that
+                carry the signal at 70 documents. See bench/results/fusion_comparison.md.
+            store: EmbeddingStore for caching.
+            rerank_depth: How many docs to send to reranker.
+            top_k: Max number of results to return.
+            memory_factors: For recency/trust boosting.
+            smart_threshold: DEPRECATED and unused. Kept only so existing callers keep
+                working. Tier assignment is now derived from the per-query score
+                distribution in ``tiering.tiers`` -- a fixed absolute cut was the
+                documented failure mode this replaced.
+            soft_threshold: DEPRECATED and unused, for the same reason.
+        """
+        self.provider = provider or self._auto_select_provider()
+        self.fusion = fusion or WeightedFusion()
+        self.store = store or EmbeddingStore()
+        self.rerank_depth = rerank_depth
+        self.top_k = top_k
+        self.memory_factors = memory_factors or MemoryFactors()
+        self.smart_threshold = smart_threshold
+        self.soft_threshold = soft_threshold
+        
+        # Stats for degradation tracking
+        self._degraded_count = 0
+        self._total_calls = 0
+
+    def _auto_select_provider(self) -> Provider:
+        """Pick best available provider automatically."""
+        nan = NaNProvider()
+        if nan.is_available():
+            return nan
+        return KeywordProvider()
+
+    def _cosine_similarity(self, v1: List[float], v2: List[float]) -> float:
+        if len(v1) != len(v2) or not v1:
+            return 0.0
+        
+        dot_product = sum(a * b for a, b in zip(v1, v2))
+        norm_a = math.sqrt(sum(a * a for a in v1))
+        norm_b = math.sqrt(sum(b * b for b in v2))
+        
+        if norm_a == 0 or norm_b == 0:
+            return 0.0
+        return max(0.0, min(1.0, dot_product / (norm_a * norm_b)))
+
+    def _apply_contract_keys(self, r: Dict[str, Any]) -> Dict[str, Any]:
+        """Ensures every result dict carries all required keys."""
+        new_r = r.copy()
+        
+        defaults = {
+            "id": None,
+            "title": "",
+            "content": "",
+            "keyword_score": 0.0,
+            "semantic_score": 0.0,
+            "rerank_score": 0.0,
+            "fusion_score": 0.0,
+            "hybrid_score": 0.0,
+            "provider": "",
+            "tier": "",
+        }
+        for k, v in defaults.items():
+            if k not in new_r:
+                new_r[k] = v
+        
+        # Ensure numeric types are correct
+        new_r["keyword_score"] = float(new_r["keyword_score"])
+        new_r["semantic_score"] = float(new_r["semantic_score"])
+        new_r["rerank_score"] = float(new_r["rerank_score"])
+        new_r["fusion_score"] = float(new_r["fusion_score"])
+        new_r["hybrid_score"] = float(new_r["hybrid_score"])
+        
+        return new_r
+
+    def smart_search(
+        self, 
+        query: str, 
+        keyword_results: Optional[List[Dict[str, Any]]] = None, 
+        top_k: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Enhanced search combining keyword + semantic results.
+        """
+        self._total_calls += 1
+        k_top = top_k or self.top_k
+
+        if not keyword_results:
+            return []
+
+        # If provider is KeywordProvider, we just rank the results (already keyword-scored)
+        if isinstance(self.provider, KeywordProvider):
+            ranked = []
+            for r in keyword_results:
+                new_r = self._apply_contract_keys(r)
+                new_r["provider"] = self.provider.name()
+                new_r["tier"] = "keyword"
+                new_r["hybrid_score"] = new_r["keyword_score"]
+                new_r["fusion_score"] = new_r["hybrid_score"]
+                ranked.append(new_r)
+            
+            ranked.sort(key=lambda r: r["keyword_score"], reverse=True)
+            return ranked[:k_top]
+
+        # Attempt semantic enhancement
+        try:
+            contents = [r.get("content", "") for r in keyword_results]
+            if not contents:
+                return [self._apply_contract_keys(r) for r in keyword_results]
+
+            # 1. Embed query and docs
+            query_vecs = self.store.vectors(self.provider, [query])
+            if not query_vecs:
+                return [self._apply_contract_keys(r) for r in keyword_results]
+            query_vec = query_vecs[0]
+
+            doc_vecs = self.store.vectors(self.provider, contents)
+            if not doc_vecs:
+                return [self._apply_contract_keys(r) for r in keyword_results]
+
+            # 2. Rerank only the HEAD of the first stage, chosen by first-stage
+            # relevance. Selecting `range(rerank_depth)` reranked the first N in
+            # arrival order: with 70 candidates every document past that window was
+            # pinned at rerank 0.0 no matter how relevant, which silently penalised
+            # most of the corpus and cost ~0.4 recall@1 against the same fusion
+            # computed over the full pool.
+            keyword_scores = [float(r.get("keyword_score", 0.0)) for r in keyword_results]
+            semantic_scores = [
+                self._cosine_similarity(query_vec, doc_vecs[i])
+                for i in range(len(keyword_results))
+            ]
+            prelim = [0.5 * k + 0.5 * s for k, s in zip(keyword_scores, semantic_scores)]
+            depth = max(1, min(len(contents), int(self.rerank_depth)))
+            subset_indices = sorted(
+                range(len(prelim)), key=lambda i: prelim[i], reverse=True
+            )[:depth]
+
+            rerank_map: Dict[int, float] = {}
+            subset_contents = [contents[i] for i in subset_indices]
+            if subset_contents:
+                rerank_results = self.provider.rerank(query, subset_contents)
+                for item in rerank_results:
+                    rerank_map[subset_indices[item["index"]]] = item["score"]
+
+            rerank_scores = [rerank_map.get(i, 0.0) for i in range(len(keyword_results))]
+
+            # 4. Fusion
+            fusion_scores = self.fusion.fuse(keyword_scores, semantic_scores, rerank_scores)
+
+            # 5. Apply Memory Factors and compute boosted hybrid scores
+            boosted_scores = []
+            for i, r in enumerate(keyword_results):
+                boost = self.memory_factors.boost(r)
+                boosted_scores.append(fusion_scores[i] * boost)
+
+            # 6. Tiers
+            all_tiers = tiers(boosted_scores)
+
+            # 7. Construct final results
+            enhanced_results = []
+            for i, r in enumerate(keyword_results):
+                new_r = self._apply_contract_keys(r)
+                new_r["provider"] = self.provider.name()
+                new_r["semantic_score"] = semantic_scores[i]
+                new_r["rerank_score"] = rerank_scores[i]
+                # hybrid_score is the documented ordering key and equals fusion_score;
+                # keeping the raw fusion here made the two diverge whenever
+                # MemoryFactors applied a boost.
+                new_r["fusion_score"] = boosted_scores[i]
+                new_r["hybrid_score"] = boosted_scores[i]
+                new_r["tier"] = all_tiers[i]
+                enhanced_results.append(new_r)
+
+            enhanced_results.sort(key=lambda x: x["hybrid_score"], reverse=True)
+            return enhanced_results[:k_top]
+
+        except Exception as e:
+            self._degraded_count += 1
+            return [
+                self._apply_contract_keys({
+                    **r,
+                    "provider": self.provider.name(),
+                    "tier": "keyword",
+                    "semantic_score": 0.0,
+                    "rerank_score": 0.0,
+                    "hybrid_score": float(r.get("keyword_score", 0.0)),
+                    "degraded_reason": type(e).__name__,
+                })
+                for r in keyword_results
+            ]
+
+    def find_related(
+        self, 
+        obs_id: int, 
+        content: Optional[str] = None, 
+        corpus: Optional[List[Dict[str, Any]]] = None, 
+        top_k: int = 5
+    ) -> List[Dict[str, Any]]:
+        """
+        Auto-discover semantically related memories.
+        """
+        if content is None or isinstance(self.provider, KeywordProvider):
+            return []
+
+        try:
+            target_vecs = self.store.vectors(self.provider, [content])
+            if not target_vecs:
+                return []
+            target_vec = target_vecs[0]
+
+            corpus_contents = [r.get("content", "") for r in corpus] if corpus else []
+            if not corpus_contents:
+                return []
+            
+            corpus_vecs = self.store.vectors(self.provider, corpus_contents)
+            if not corpus_vecs:
+                return []
+
+            related = []
+            for i, r in enumerate(corpus):
+                if r.get("id") == obs_id:
+                    continue
+                
+                sim = self._cosine_similarity(target_vec, corpus_vecs[i])
+                related.append({
+                    "id": r.get("id"),
+                    "title": r.get("title", ""),
+                    "content": r.get("content", ""),
+                    "similarity": sim
+                })
+
+            related.sort(key=lambda x: x["similarity"], reverse=True)
+            return related[:top_k]
+
+        except Exception:
+            return []
+
+    def stats(self) -> Dict[str, Any]:
+        return {
+            "total_calls": self._total_calls,
+            "degraded_count": self._degraded_count,
+            "degradation_rate": self._degraded_count / self._total_calls if self._total_calls > 0 else 0.0
+        }

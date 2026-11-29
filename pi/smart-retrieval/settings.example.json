@@ -1,0 +1,15 @@
+{
+  "enabled": true,
+  "transport": "native",
+  "repoRoot": null,
+  "provider": "auto",
+  "fusion": "weighted",
+  "rerankDepth": 20,
+  "topK": 10,
+  "cachePath": null,
+  "engramDb": "~/.engram/engram.db",
+  "useEngramCandidates": true,
+  "timeoutSeconds": 30,
+  "maxRetries": 2,
+  "reviewMode": null
+}
