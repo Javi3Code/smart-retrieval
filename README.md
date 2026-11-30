@@ -230,6 +230,14 @@ latency), truncates the live log, and deletes archives older than
 rotation, history is bounded by compaction, and `purge --yes` removes every
 trace when you want it gone.
 
+### Reviewing it
+
+`skills/telemetry-review/` is an agent skill (LLM-first) encoding the
+evidence-driven loop: read `report`/`queries`, classify misses (corpus gap vs
+candidate generation vs ranking), then accept, maintain, or propose a change
+validated against the bench. Ask any session in this repo to "revisar telemetría"
+or "telemetry review" to run it.
+
 ## Benchmarks
 
 Measured, not claimed. `bench/` is an in-repo lab: 70 Engram-style memories and **75 queries** (25 lexical /
