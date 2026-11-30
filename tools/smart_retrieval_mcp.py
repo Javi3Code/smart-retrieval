@@ -1,8 +1,16 @@
 import sys
 import json
 import os
+import time
 import traceback
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+# Make src/ importable from this module regardless of the caller's cwd.
+_SRC = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src'))
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+import telemetry
 
 def log_error(msg: str):
     sys.stderr.write(f"ERROR: {msg}\n")
@@ -80,44 +88,130 @@ def get_engram_source():
     import sources
     return sources.EngramSource(db_path=os.environ.get("NAN_ENGRAM_DB") or None)
 
-def handle_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+def get_telemetry() -> telemetry.NullTelemetry:
+    """Telemetry is opt-in: only a NAN_TELEMETRY_PATH setting turns it on."""
+    return telemetry.get_telemetry(os.environ.get("NAN_TELEMETRY_PATH"))
+
+
+def _provider_name(retriever, results: List[Dict[str, Any]]) -> str:
+    for r in results:
+        name = r.get("provider")
+        if isinstance(name, str) and name:
+            return name
+    try:
+        return retriever.provider.name()
+    except Exception:
+        return ""
+
+
+def run_smart_search(
+    query: str,
+    keyword_results: Optional[List[Dict[str, Any]]] = None,
+    top_k: int = 10,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """The single instrumented execution path for smart_search.
+
+    Both transports (native bridge and MCP server) call this, so telemetry and
+    the Engram-candidate fallback cannot drift between them.
+    Returns (results, error); exactly one is None.
+    """
     retriever = get_smart_retrieval()
-    
+    source = "candidates" if keyword_results is not None else None
+    use_engram_candidates = os.environ.get("NAN_USE_ENGRAM_CANDIDATES", "true").lower() == "true"
+
+    if keyword_results is None and use_engram_candidates:
+        try:
+            source_obj = get_engram_source()
+            if not source_obj.is_available():
+                return [], "Engram DB is unavailable. Please ensure Engram is running and ~/.engram/engram.db is accessible."
+            keyword_results = source_obj.candidates(query, top_k=top_k)
+            source = "engram_db"
+        except ImportError:
+            return [], "Keyword results were requested but EngramSource (src/sources.py) is missing. Please provide keyword_results or install the module."
+        except Exception as e:
+            return [], f"Error fetching candidates from Engram: {str(e)}"
+
+    if keyword_results is None:
+        keyword_results = []
+        source = "none"
+
+    started = time.monotonic()
+    results = retriever.smart_search(query, keyword_results=keyword_results, top_k=top_k)
+    latency_ms = (time.monotonic() - started) * 1000.0
+
+    degraded_reason = next(
+        (r["degraded_reason"] for r in results if r.get("degraded_reason")), None
+    )
+    get_telemetry().log_event(
+        telemetry.event_fields(
+            tool="smart_search",
+            query=query,
+            source=source,
+            n_candidates=len(keyword_results),
+            results=results,
+            provider=_provider_name(retriever, results),
+            degraded=degraded_reason is not None,
+            degraded_reason=degraded_reason,
+            latency_ms=latency_ms,
+        )
+    )
+    return results, None
+
+
+def run_find_related(
+    obs_id: int,
+    content: Optional[str] = None,
+    corpus: Optional[List[Dict[str, Any]]] = None,
+    top_k: int = 5,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """The single instrumented execution path for find_related."""
+    retriever = get_smart_retrieval()
+    started = time.monotonic()
+    results = retriever.find_related(obs_id, content=content, corpus=corpus, top_k=top_k)
+    latency_ms = (time.monotonic() - started) * 1000.0
+    get_telemetry().log_event(
+        telemetry.event_fields(
+            tool="find_related",
+            obs_id=obs_id,
+            n_corpus=len(corpus) if corpus else 0,
+            results=results,
+            provider=_provider_name(retriever, results),
+            latency_ms=latency_ms,
+        )
+    )
+    return results, None
+
+
+def handle_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     if name == "smart_search":
         query = arguments.get("query")
         if not query:
             raise ValueError("Missing required parameter: query")
-        
-        top_k = arguments.get("top_k", 10)
-        keyword_results = arguments.get("keyword_results")
-        use_engram_candidates = os.environ.get("NAN_USE_ENGRAM_CANDIDATES", "true").lower() == "true"
 
-        if keyword_results is None and use_engram_candidates:
-            try:
-                source = get_engram_source()
-                if not source.is_available():
-                    return {"error": "Engram DB is unavailable. Please ensure Engram is running and ~/.engram/engram.db is accessible."}
-                keyword_results = source.candidates(query, top_k=top_k)
-            except ImportError:
-                return {"error": "Keyword results were requested but EngramSource (src/sources.py) is missing. Please provide keyword_results or install the module."}
-            except Exception as e:
-                return {"error": f"Error fetching candidates from Engram: {str(e)}"}
-
-        results = retriever.smart_search(query, keyword_results=keyword_results, top_k=top_k)
+        results, error = run_smart_search(
+            query,
+            keyword_results=arguments.get("keyword_results"),
+            top_k=arguments.get("top_k", 10),
+        )
+        if error is not None:
+            return {"error": error}
         return {"content": [{"type": "text", "text": json.dumps(results)}]}
 
     elif name == "find_related":
         obs_id = arguments.get("obs_id")
         if obs_id is None:
             raise ValueError("Missing required parameter: obs_id")
-        
-        content = arguments.get("content")
-        corpus = arguments.get("corpus")
-        top_k = arguments.get("top_k", 5)
 
-        results = retriever.find_related(obs_id, content=content, corpus=corpus, top_k=top_k)
+        results, error = run_find_related(
+            obs_id,
+            content=arguments.get("content"),
+            corpus=arguments.get("corpus"),
+            top_k=arguments.get("top_k", 5),
+        )
+        if error is not None:
+            return {"error": error}
         return {"content": [{"type": "text", "text": json.dumps(results)}]}
-    
+
     else:
         raise ValueError(f"Tool '{name}' not found")
 

@@ -161,6 +161,8 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 | `NAN_EMBED_MODEL` | `qwen3-embedding` | embeddings model (4096 dims, unmetered) |
 | `NAN_RERANK_MODEL` | `rerank` | rerank model (Qwen3-Reranker-8B, unmetered) |
 | `NAN_TIMEOUT` | `30` | per-request timeout, seconds |
+| `NAN_TELEMETRY_PATH` | unset | **opt-in** runtime telemetry: set a JSONL path and every tool call appends one event (see below) |
+| `NAN_TELEMETRY_MAX_BYTES` | `1048576` | rotate the live telemetry log to a dated sibling past this size |
 | `NAN_MAX_RETRIES` | `2` | bounded retries on 429 / 5xx, honouring `Retry-After` |
 | `NAN_MAX_RETRY_WAIT` | `5` | cap, seconds, on a single retry wait |
 | `OPENAI_API_KEY` | unset | any OpenAI-compatible provider |
@@ -189,6 +191,44 @@ because a hang is not graceful degradation.
 | no candidates / no content | `[]` | `[]` |
 
 `.stats()` reports `total_calls`, `degraded_count` and `degradation_rate`, so silence is measurable.
+
+## Runtime telemetry
+
+Telemetry answers, from live use, the three production questions: *does it
+work?* (errors, fallbacks), *does it work well?* (empty-rate, score drift),
+*at what cost?* (latency). It is **opt-in and off by default**: nothing is
+written until you set `telemetryPath` in the settings file (or
+`NAN_TELEMETRY_PATH` in the environment). One JSON event per tool call:
+
+```json
+{"ts":"2026-11-30T20:24:05Z","tool":"smart_search","query":"engram benchmark",
+ "source":"engram_db","n_candidates":12,"n_results":5,"top_score":0.83,
+ "tiers":{"strong":2,"weak":3},"provider":"nan","degraded":false,
+ "degraded_reason":null,"latency_ms":412.0}
+```
+
+Contract: never raises (a telemetry failure can never break retrieval),
+self-rotates at 1 MiB so the live log stays bounded, stores the query text
+truncated to 200 characters (enough to mine misses, small enough to stay
+compact). Both transports — native bridge and MCP server — run through one
+shared execution path, so events cannot drift between them.
+
+Inspect and maintain it with the repo tool:
+
+```bash
+python3 tools/telemetry_tool.py report          # health: calls, empty-rate, latency p95
+python3 tools/telemetry_tool.py queries         # per-query: miss mining, top offenders
+python3 tools/telemetry_tool.py paths           # every telemetry file, with sizes
+python3 tools/telemetry_tool.py compact         # dated compressed archive + truncate + purge
+python3 tools/telemetry_tool.py purge --yes     # remove every telemetry file
+```
+
+`compact` archives the live log into `events.compact.<date>.jsonl` (one line
+per (tool, query) group with call counts, empty counts, degradation and
+latency), truncates the live log, and deletes archives older than
+`--keep-days` (default 30). Nothing accumulates: the live log is bounded by
+rotation, history is bounded by compaction, and `purge --yes` removes every
+trace when you want it gone.
 
 ## Benchmarks
 

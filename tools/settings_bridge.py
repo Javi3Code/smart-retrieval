@@ -13,6 +13,8 @@ MAPPING = {
     "cachePath": "NAN_CACHE_PATH",
     "engramDb": "NAN_ENGRAM_DB",
     "useEngramCandidates": "NAN_USE_ENGRAM_CANDIDATES",
+    "telemetryPath": "NAN_TELEMETRY_PATH",
+    "telemetryMaxBytes": "NAN_TELEMETRY_MAX_BYTES",
     "timeoutSeconds": "NAN_TIMEOUT",
     "maxRetries": "NAN_MAX_RETRIES",
 }
@@ -26,6 +28,8 @@ SCHEMA = {
     "cachePath": {"type": "string", "nullable": True},
     "engramDb": {"type": "string", "nullable": True},
     "useEngramCandidates": {"type": "boolean"},
+    "telemetryPath": {"type": "string", "nullable": True},
+    "telemetryMaxBytes": {"type": "integer", "min": 1024, "nullable": True},
     "timeoutSeconds": {"type": "integer", "min": 1},
     "maxRetries": {"type": "integer", "min": 0},
     "reviewMode": {"type": "boolean", "nullable": True},
@@ -93,32 +97,33 @@ def _apply_env(settings: dict) -> None:
 def _call(settings: dict, tool: str, args_json: str) -> int:
     """One-shot invocation used by the native Pi tools.
 
-    Deliberately reuses the same builder the MCP server uses, so the native and
-    MCP transports cannot drift apart.
+    Deliberately reuses the same instrumented execution path the MCP server
+    uses, so the native and MCP transports cannot drift apart.
     """
     _apply_env(settings)
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import smart_retrieval_mcp as mcp
 
     args = json.loads(args_json) if args_json else {}
-    retriever = mcp.get_smart_retrieval()
     if tool == "smart_search":
-        result = retriever.smart_search(
+        results, error = mcp.run_smart_search(
             args.get("query", ""),
             keyword_results=args.get("keyword_results"),
-            top_k=args.get("top_k"),
+            top_k=args.get("top_k", 10),
         )
+        payload = {"error": error} if error is not None else results
     elif tool == "find_related":
-        result = retriever.find_related(
+        results, error = mcp.run_find_related(
             args["obs_id"],
             content=args.get("content"),
             corpus=args.get("corpus"),
-            top_k=args.get("top_k"),
+            top_k=args.get("top_k", 5),
         )
+        payload = {"error": error} if error is not None else results
     else:
         sys.stderr.write(f"unknown tool {tool!r}; expected smart_search | find_related\n")
         return 2
-    print(json.dumps(result, ensure_ascii=False))
+    print(json.dumps(payload, ensure_ascii=False))
     return 0
 
 
