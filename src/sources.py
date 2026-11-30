@@ -55,28 +55,69 @@ class EngramSource:
     def candidates(self, query: str, top_k: int = 10) -> List[Dict[str, Any]]:
         """
         Returns a list of candidate observations matching the query.
-        Uses a simple SQL LIKE for now (keyword search).
+
+        Terms are OR-joined: a whole-phrase LIKE almost never matches a
+        natural-language query (the measured failure mode: the phrase must
+        appear verbatim in title or content). Each term contributes a LIKE on
+        title and content; more matching terms rank higher.
         """
         conn = self._get_connection()
         if conn is None:
             return []
 
+        # Split on whitespace, keep alphanumeric core, drop noise words and
+        # duplicates; cap the term count so a huge query cannot explode the SQL.
+        stop = {"the", "a", "an", "of", "and", "or", "to", "in", "for", "on",
+                "with", "is", "are", "how", "what", "de", "la", "el", "y", "en", "para"}
+        terms = []
+        seen = set()
+        for raw in query.lower().split():
+            term = "".join(ch for ch in raw if ch.isalnum())
+            if not term or term in stop or term in seen or len(term) < 3:
+                continue
+            seen.add(term)
+            terms.append(term)
+        terms = terms[:8]
+        if not terms:
+            return []
+
         try:
             cursor = conn.cursor()
-            # We search in title and content.
-            # Note: Using LIKE '%query%' is a simple fallback.
-            # In a real system we'd use FTS.
-            sql = """
-                SELECT id, title, content 
-                FROM observations 
-                WHERE deleted_at IS NULL 
-                  AND (title LIKE ? OR content LIKE ?)
-                ORDER BY created_at DESC
+            # One LIKE per (term, column); every match adds 1 to the score, so
+            # observations matching more terms rank first.
+            matches = []
+            params: list = []
+            for term in terms:
+                like = f"%{term}%"
+                matches.append("(title LIKE ? OR content LIKE ?)")
+                params.extend([like, like])
+            where = " OR ".join(matches)
+            score = " + ".join(
+                f"(CASE WHEN title LIKE ? THEN 1 ELSE 0 END)"
+                f" + (CASE WHEN content LIKE ? THEN 1 ELSE 0 END)"
+                for _ in terms
+            )
+            score_params: list = []
+            for term in terms:
+                like = f"%{term}%"
+                score_params.extend([like, like])
+            sql = f"""
+                SELECT id, title, content, ({score}) AS keyword_score
+                FROM observations
+                WHERE deleted_at IS NULL
+                  AND ({where})
+                ORDER BY keyword_score DESC, created_at DESC
                 LIMIT ?
             """
-            search_term = f"%{query}%"
-            cursor.execute(sql, (search_term, search_term, top_k))
-            return cursor.fetchall()
+            cursor.execute(sql, params + score_params + [top_k])
+            rows = cursor.fetchall()
+            for r in rows:
+                r.setdefault("keyword_score", 0.0)
+                try:
+                    r["keyword_score"] = float(r["keyword_score"])
+                except (TypeError, ValueError):
+                    r["keyword_score"] = 0.0
+            return rows
         except Exception:
             return []
 
