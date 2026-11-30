@@ -53,6 +53,10 @@ run mkdir -p "$EXT_DST"
 for f in index.ts settings.example.json README.md; do
   run cp "$REPO_ROOT/pi/smart-retrieval/$f" "$EXT_DST/$f"
 done
+# Key helper: the extension resolves it at <ext>/scripts (installed) or repo scripts/.
+run mkdir -p "$EXT_DST/scripts"
+run cp "$REPO_ROOT/scripts/nan_api_key.sh" "$EXT_DST/scripts/nan_api_key.sh"
+run chmod +x "$EXT_DST/scripts/nan_api_key.sh"
 
 say ""
 say "2/4 writing settings (never overwriting an existing file)"

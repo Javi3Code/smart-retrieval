@@ -14,11 +14,36 @@
  *                 and invites the model to call whichever it notices first.
  */
 
-import { spawnSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
+
+/** Resolve NaN API key via the local helper script (no external tool exposure in this file). */
+function resolveNanKey(env: Record<string, string>): string | null {
+  if ("NAN_API_KEY" in env) return env["NAN_API_KEY"];
+
+  // Repo layout: pi/smart-retrieval/../../scripts; installed layout: <ext>/scripts.
+  const scriptPath = [
+    path.join(HERE, "..", "..", "scripts", "nan_api_key.sh"),
+    path.join(HERE, "scripts", "nan_api_key.sh"),
+  ].find((p) => existsSync(p));
+  if (!scriptPath) return null;
+
+  try {
+    const output = execSync(`"${scriptPath}"`, { encoding: "utf8" }).trim();
+    return output || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Extend the spawn env so every Python subprocess sees NAN_API_KEY. */
+function extendEnv(env: Record<string, string>): void {
+  const key = resolveNanKey(env);
+  if (key) env["NAN_API_KEY"] = key;
+}
 
 /** Directory of this extension, so nothing depends on the caller's cwd. */
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -94,10 +119,12 @@ function loadSettings(file: string): { settings: Settings; env: Record<string, s
 }
 
 function callBridge(bridge: string, file: string, tool: string, args: unknown): string {
+  const childEnv: Record<string, string> = { ...process.env };
+  extendEnv(childEnv);
   const run = spawnSync(
     "python3",
     [bridge, file, "--call", tool, "--args", JSON.stringify(args)],
-    { encoding: "utf8", env: { ...process.env } },
+    { encoding: "utf8", env: childEnv },
   );
   if (run.status !== 0) {
     throw new Error(`${tool} failed: ${(run.stderr || "").trim() || `exit ${run.status}`}`);

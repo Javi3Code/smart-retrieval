@@ -32,3 +32,5 @@ agents.md
 node_modules/
 install.log
 .smart-retrieval-install*
+# local config: NaN API key resolved from machine config
+scripts/nan_api_key.key
