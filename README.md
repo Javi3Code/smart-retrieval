@@ -232,7 +232,7 @@ trace when you want it gone.
 
 ### Reviewing it
 
-`skills/telemetry-review/` is an agent skill (LLM-first) encoding the
+`.agents/skills/telemetry-review/` is an agent skill (LLM-first) encoding the
 evidence-driven loop: read `report`/`queries`, classify misses (corpus gap vs
 candidate generation vs ranking), then accept, maintain, or propose a change
 validated against the bench. Ask any session in this repo to "revisar telemetría"
