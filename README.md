@@ -113,7 +113,7 @@ candidates it is given.
 ## Install
 
 ```bash
-cd jai_nan_engram_lego        # this repository
+cd smart-retrieval             # this repository
 pip install -e .              # core module — the keyword fallback needs nothing else
 pip install -e ".[nan]"       # optional: the openai SDK, only if you want OpenAIProvider
 pip install -e ".[dev]"       # optional: pytest, to run the suite
