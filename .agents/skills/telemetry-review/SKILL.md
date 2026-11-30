@@ -3,7 +3,7 @@ name: telemetry-review
 description: "Trigger: revisar telemetría, telemetry review, how is smart retrieval doing, minar misses, retrieval health, aceptar resultados, proponer mejoras retrieval. Evidence-driven review loop over smart-retrieval runtime telemetry: read metrics, mine failed queries, then accept, maintain, or propose a measured improvement."
 license: Apache-2.0
 metadata:
-  author: gentleman-programming
+  author: javi3code
   version: "1.0"
 ---
 
