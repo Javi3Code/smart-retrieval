@@ -52,6 +52,10 @@ class SmartRetrieval:
                 documented failure mode this replaced.
             soft_threshold: DEPRECATED and unused, for the same reason.
         """
+        # Set by _auto_select_provider() when it could not get a semantic
+        # provider and had to settle for keyword ranking. Explicitly requested
+        # providers (NAN_PROVIDER=keyword) are a choice, not a degradation.
+        self._auto_fallback_reason: Optional[str] = None
         self.provider = provider or self._auto_select_provider()
         self.fusion = fusion or WeightedFusion()
         self.store = store or EmbeddingStore()
@@ -66,10 +70,18 @@ class SmartRetrieval:
         self._total_calls = 0
 
     def _auto_select_provider(self) -> Provider:
-        """Pick best available provider automatically."""
+        """Pick best available provider automatically.
+
+        Falling back to keyword ranking is recorded in ``_auto_fallback_reason``
+        instead of passing silently: without it a keyword-only run looked
+        identical to a healthy semantic run (0 ms latency, ``tier: keyword``,
+        ``degraded: 0.0%``) while reporting raw term counts as ``top_score``.
+        The project rule is NaN always, so losing it must be visible.
+        """
         nan = NaNProvider()
         if nan.is_available():
             return nan
+        self._auto_fallback_reason = "no_semantic_provider"
         return KeywordProvider()
 
     def _cosine_similarity(self, v1: List[float], v2: List[float]) -> float:
@@ -137,6 +149,8 @@ class SmartRetrieval:
                 new_r["tier"] = "keyword"
                 new_r["hybrid_score"] = new_r["keyword_score"]
                 new_r["fusion_score"] = new_r["hybrid_score"]
+                if self._auto_fallback_reason:
+                    new_r["degraded_reason"] = self._auto_fallback_reason
                 ranked.append(new_r)
             
             ranked.sort(key=lambda r: r["keyword_score"], reverse=True)
