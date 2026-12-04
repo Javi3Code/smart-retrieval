@@ -18,10 +18,14 @@ It never replaces Engram — it enhances it surgically, only where keyword falls
 
 | Method | Signature | Yields |
 |---|---|---|
-| `smart_search` | `smart_search(query, keyword_results=None, top_k=10)` | your candidates reordered, each with `id`, `title`, `content`, `keyword_score`, `semantic_score`, `rerank_score`, `hybrid_score`, `provider`, `tier` |
+| `smart_search` | `smart_search(query, keyword_results=None, top_k=10)` | your candidates reordered, each with `id`, `title`, `content`, `keyword_score`, `semantic_score`, `rerank_score`, `fusion_score`, `hybrid_score`, `provider`, `tier`, plus `degraded_reason` when the semantic provider was lost |
 | `find_related` | `find_related(obs_id, content=None, corpus=None, top_k=5)` | `[{"id", "title", "similarity"}, ...]` sorted by semantic closeness |
 
-`tier` is `smart` (hybrid ≥ 0.6), `soft` (≥ 0.3), `weak`, or `keyword` when running on the fallback.
+`tier` is `smart`, `soft`, `weak` or `keyword`. The first three are **relative to the query**: a z-score plus
+top-1 margin computed over that result set (`src/tiering.py`), not fixed cuts — `smart` means "clear outlier
+here", not "good in absolute terms", and a two-row result set collapses to `weak`. `keyword` means the
+fallback ran. Scores are equally local: `hybrid_score` is not comparable across queries, and on the keyword
+path it is a raw term-match count (0..8), not a similarity.
 
 Graceful degradation to keyword-only results when NaN is unavailable — no errors, no crashes.
 
@@ -186,9 +190,12 @@ because a hang is not graceful degradation.
 | Situation | `smart_search` | `find_related` |
 |---|---|---|
 | NaN available | candidates reordered by fusion, tiers from the score distribution | related memories with similarity |
-| NaN unavailable | keyword order, `tier="keyword"`, no network | `[]` — task deferred, no error |
+| NaN unavailable | keyword order, `tier="keyword"`, `degraded_reason="no_semantic_provider"`, no network | `[]` — task deferred, no error |
 | provider errors / 429 after retries | keyword order plus `degraded_reason`; the full result contract still holds | `[]` |
 | no candidates / no content | `[]` | `[]` |
+
+Getting keyword results because no semantic provider could be reached is a **degradation and says so**.
+Asking for them on purpose (`NAN_PROVIDER=keyword`) is a choice and is not marked degraded.
 
 `.stats()` reports `total_calls`, `degraded_count` and `degradation_rate`, so silence is measurable.
 
