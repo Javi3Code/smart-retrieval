@@ -12,6 +12,9 @@ if _SRC not in sys.path:
 
 import telemetry
 
+SMART_SEARCH_DESCRIPTION = "Re-rank memory results by meaning (embeddings, rerank, calibrated fusion). Use it after mem_search on a broad or ambiguous topic, or when mem_search returned too many plausible hits and you need the best few. Its first stage is keyword LIKE over terms of 3+ chars, max 8 terms, no stemming or synonyms: pass 3-8 distinctive terms, not a sentence. Omit keyword_results to let it read Engram's candidate pool read-only, unless that is disabled in settings."
+FIND_RELATED_DESCRIPTION = "Find memories semantically related to one observation. With a semantic provider available, give it obs_id and it resolves the observation and its candidate pool from Engram itself; pass content or corpus to supply your own instead. It returns an empty list when it has nothing to compare against — no semantic provider, an unknown observation, no candidates, or a failed Engram read or provider call — so an empty result is not proof that nothing related exists."
+
 def log_error(msg: str):
     sys.stderr.write(f"ERROR: {msg}\n")
     sys.stderr.flush()
@@ -118,14 +121,28 @@ def run_smart_search(
     retriever = get_smart_retrieval()
     source = "candidates" if keyword_results is not None else None
     use_engram_candidates = os.environ.get("NAN_USE_ENGRAM_CANDIDATES", "true").lower() == "true"
+    degraded_reason: Optional[str] = None
 
     if keyword_results is None and use_engram_candidates:
+        source_obj = None
         try:
             source_obj = get_engram_source()
             if not source_obj.is_available():
                 return [], "Engram DB is unavailable. Please ensure Engram is running and ~/.engram/engram.db is accessible."
             keyword_results = source_obj.candidates(query, top_k=top_k)
             source = "engram_db"
+            if source_obj.last_error:
+                # The read never raises; it records what went wrong instead.
+                # A broken read returns [] exactly like a legitimately empty
+                # pool, so the cause is surfaced here: one stderr line marking
+                # the event degraded. What the tool returns does not change.
+                kind, _, detail = str(source_obj.last_error).partition(": ")
+                if kind == "engram_unavailable":
+                    degraded_reason = "engram_unavailable"
+                    log_error(f"smart_search: Engram store unavailable ({detail})")
+                else:
+                    degraded_reason = "engram_read_failed"
+                    log_error(f"smart_search: Engram read failed ({detail})")
         except ImportError:
             return [], "Keyword results were requested but EngramSource (src/sources.py) is missing. Please provide keyword_results or install the module."
         except Exception as e:
@@ -139,9 +156,12 @@ def run_smart_search(
     results = retriever.smart_search(query, keyword_results=keyword_results, top_k=top_k)
     latency_ms = (time.monotonic() - started) * 1000.0
 
-    degraded_reason = next(
+    rank_degraded_reason = next(
         (r["degraded_reason"] for r in results if r.get("degraded_reason")), None
     )
+    # A failed Engram read outranks a rank-level degradation: the pool was
+    # broken, so whatever the ranking concluded is not the story to tell.
+    degraded_reason = degraded_reason or rank_degraded_reason
     get_telemetry().log_event(
         telemetry.event_fields(
             tool="smart_search",
@@ -164,19 +184,109 @@ def run_find_related(
     corpus: Optional[List[Dict[str, Any]]] = None,
     top_k: int = 5,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-    """The single instrumented execution path for find_related."""
+    """The single instrumented execution path for find_related.
+
+    Resolution contract: what the caller supplies wins as-is; what is missing
+    is read here from Engram — the observation row by id, and, when no corpus
+    was given, a candidate pool built by the same read-only candidate source
+    run_smart_search uses when the caller supplies none. This function stays
+    the only place that fetches, so both transports cannot drift apart.
+    """
     retriever = get_smart_retrieval()
+    source = "candidates" if corpus else "none"
+    degraded_reason: Optional[str] = None
+
+    # find_related is a semantic-only operation: a KeywordProvider can never
+    # rank it, and the spec (S3) says that case returns []. Every Engram read
+    # below exists only when semantic ranking is possible, so skip it there too.
+    from providers import KeywordProvider
+    can_rank = not isinstance(retriever.provider, KeywordProvider)
+
+    if can_rank and (content is None or not corpus):
+        source_obj = None
+        try:
+            source_obj = get_engram_source()
+        except ImportError as e:
+            degraded_reason = "engram_unavailable"
+            log_error(f"find_related: EngramSource is unavailable ({e})")
+        except Exception as e:
+            degraded_reason = "engram_read_failed"
+            log_error(f"find_related: building EngramSource failed ({type(e).__name__}: {e})")
+
+        if source_obj is not None:
+            if not source_obj.is_available():
+                degraded_reason = "engram_unavailable"
+                log_error(f"find_related: Engram DB unavailable; obs {obs_id} was not resolved")
+            else:
+                try:
+                    if content is None:
+                        row = source_obj.get(obs_id)  # None for unknown/deleted ids
+                        if row:
+                            content = row.get("content")
+                    if not corpus and content is not None:
+                        # Wider than top_k so the semantic layer orders a real
+                        # neighbourhood instead of just the requested count.
+                        corpus = source_obj.candidates(content, top_k=max(top_k, 20))
+                        source = "engram_db"
+                except ImportError as e:
+                    degraded_reason = "engram_unavailable"
+                    log_error(f"find_related: Engram read is unavailable ({e})")
+                except Exception as e:
+                    degraded_reason = "engram_read_failed"
+                    log_error(f"find_related: Engram read failed ({type(e).__name__}: {e})")
+                if degraded_reason is None and source_obj.last_error:
+                    # The read never raises; it records what went wrong instead.
+                    kind, _, detail = str(source_obj.last_error).partition(": ")
+                    if kind == "engram_unavailable":
+                        degraded_reason = kind
+                        log_error(f"find_related: Engram store unavailable ({detail})")
+                    else:
+                        degraded_reason = "engram_read_failed"
+                        log_error(f"find_related: Engram read failed ({detail})")
+
+    # A ranking or provider failure must be diagnosable, not silent. Where the
+    # error surfaces as an exception we log it directly; where the underlying
+    # call swallows it into an empty result, "explicit content plus a
+    # non-empty corpus with a rankable row returned nothing" is the signature:
+    # a healthy semantic provider with such inputs always ranks the rows
+    # (there is no similarity cutoff in ranking), so emptiness there means the
+    # provider or the ranking failed. The signature is only valid where
+    # embedding actually runs: a KeywordProvider legitimately returns [] from
+    # explicit inputs without ever embedding (find_related is semantic-only),
+    # so that case stays quiet.
+    rankable = (
+        can_rank
+        and content is not None
+        and bool(corpus)
+        and any(r.get("id") != obs_id for r in corpus)
+    )
     started = time.monotonic()
-    results = retriever.find_related(obs_id, content=content, corpus=corpus, top_k=top_k)
+    try:
+        results = retriever.find_related(obs_id, content=content, corpus=corpus, top_k=top_k)
+    except Exception as e:
+        results = []
+        degraded_reason = "provider_error"
+        log_error(f"find_related: provider or ranking failed ({type(e).__name__}: {e})")
+    else:
+        if degraded_reason is None and rankable and not results:
+            degraded_reason = "provider_error"
+            log_error(
+                "find_related: provider or ranking failed: rankable inputs "
+                "produced an empty result"
+            )
     latency_ms = (time.monotonic() - started) * 1000.0
     get_telemetry().log_event(
         telemetry.event_fields(
             tool="find_related",
             obs_id=obs_id,
+            source=source,
+            n_candidates=len(corpus) if corpus else 0,
             n_corpus=len(corpus) if corpus else 0,
             results=results,
             provider=_provider_name(retriever, results),
             latency_ms=latency_ms,
+            degraded=degraded_reason is not None,
+            degraded_reason=degraded_reason,
         )
     )
     return results, None
@@ -251,7 +361,7 @@ def main():
                         "tools": [
                             {
                                 "name": "smart_search",
-                                "description": "Perform smart search with semantic enhancement and reranking.",
+                                "description": SMART_SEARCH_DESCRIPTION,
                                 "inputSchema": {
                                     "type": "object",
                                     "properties": {
@@ -264,7 +374,7 @@ def main():
                             },
                             {
                                 "name": "find_related",
-                                "description": "Find semantically related observations.",
+                                "description": FIND_RELATED_DESCRIPTION,
                                 "inputSchema": {
                                     "type": "object",
                                     "properties": {

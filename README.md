@@ -21,6 +21,10 @@ It never replaces Engram — it enhances it surgically, only where keyword falls
 | `smart_search` | `smart_search(query, keyword_results=None, top_k=10)` | your candidates reordered, each with `id`, `title`, `content`, `keyword_score`, `semantic_score`, `rerank_score`, `fusion_score`, `hybrid_score`, `provider`, `tier`, plus `degraded_reason` when the semantic provider was lost |
 | `find_related` | `find_related(obs_id, content=None, corpus=None, top_k=5)` | `[{"id", "title", "similarity"}, ...]` sorted by semantic closeness |
 
+**When to use:**
+- `smart_search`: Use *after* `mem_search` on a broad or ambiguous topic, or when `mem_search` returned too many plausible hits. For the first stage, pass **3-8 distinctive terms** (not a sentence) to avoid noise.
+- `find_related`: with a semantic provider available, give it an `obs_id` and it resolves the observation and its candidate pool from Engram itself, so it is useful exactly when you do *not* have candidates in hand. Pass `content` or `corpus` to supply your own instead — fetching then covers only what is missing. An empty result means no semantic provider, an unknown observation, no candidates, or a failed Engram read or provider call — it is not proof that nothing related exists.
+
 `tier` is `smart`, `soft`, `weak` or `keyword`. The first three are **relative to the query**: a z-score plus
 top-1 margin computed over that result set (`src/tiering.py`), not fixed cuts — `smart` means "clear outlier
 here", not "good in absolute terms", and a two-row result set collapses to `weak`. `keyword` means the
@@ -146,8 +150,19 @@ obs = mem_get_observation(42)
 related = retriever.find_related(42, content=obs["content"], corpus=my_corpus, top_k=5)
 ```
 
-`smart_search` reorders candidates you supply — it never fetches documents itself; with no `keyword_results`
-it returns `[]` by design. `find_related` with no `content` returns `[]`: no content, no work, no error.
+These are library calls: they rank what you hand them and fetch nothing themselves — the Engram reads
+described below happen on the tool path (`run_smart_search` / `run_find_related`), which resolves what the
+caller leaves out. `smart_search` reorders candidates: pass them from `mem_search`, or omit `keyword_results`
+— it then reads Engram's candidate pool read-only, unless that is disabled in settings. `find_related` is the
+reverse: given only an `obs_id` it resolves the observation and builds its candidate pool from Engram itself,
+while explicit `content` or `corpus` are used as-is and only what is missing is fetched.
+
+At call time nothing raises. `find_related` degrades to `[]` on a failed Engram read or provider call — logged,
+and marked degraded in telemetry. `smart_search` reacts differently by failure: an unavailable store returns an
+error string; a failed read returns `[]` with the event marked degraded; a provider failure returns
+keyword-ordered rows plus `degraded_reason` — the full result contract still holds. Configuration errors are
+different and fail fast on purpose (`NAN_FUSION=bogus` exits with a `ValueError` instead of running on
+defaults). And an empty `find_related` result is not proof that nothing related exists.
 
 To skip Engram plumbing entirely, `EngramSource` reads `~/.engram/engram.db` read-only:
 
@@ -189,13 +204,16 @@ because a hang is not graceful degradation.
 
 | Situation | `smart_search` | `find_related` |
 |---|---|---|
-| NaN available | candidates reordered by fusion, tiers from the score distribution | related memories with similarity |
-| NaN unavailable | keyword order, `tier="keyword"`, `degraded_reason="no_semantic_provider"`, no network | `[]` — task deferred, no error |
-| provider errors / 429 after retries | keyword order plus `degraded_reason`; the full result contract still holds | `[]` |
-| no candidates / no content | `[]` | `[]` |
+| NaN available | candidates reordered by fusion, tiers from the score distribution | related memories with similarity; given only an `obs_id`, it resolves the observation and its pool from Engram itself |
+| NaN unavailable | keyword order, `tier="keyword"`, `degraded_reason="no_semantic_provider"`, no network | `[]` — semantic-only, so the task is deferred, nothing is fetched, no error |
+| provider errors / 429 after retries | keyword order plus `degraded_reason`; the full result contract still holds | `[]` plus `degraded_reason="provider_error"` and one logged line |
+| no candidates / no content | `[]` | it fetches what is missing when given an `obs_id`; `[]` if the observation is unknown or the pool comes back empty — an empty result, never an error |
+| Engram store unavailable or unreadable | an error string, returned by the tool | `[]` plus `degraded_reason="engram_unavailable"` and one logged line |
+| Engram read fails (schema drift, corrupted store) | `[]` plus `degraded_reason="engram_read_failed"` and one logged line | `[]` plus `degraded_reason="engram_read_failed"` and one logged line |
 
 Getting keyword results because no semantic provider could be reached is a **degradation and says so**.
-Asking for them on purpose (`NAN_PROVIDER=keyword`) is a choice and is not marked degraded.
+Asking for them on purpose (`NAN_PROVIDER=keyword`) is a choice and is not marked degraded. An empty
+`find_related` result, for any of the reasons above, is not proof that nothing related exists.
 
 `.stats()` reports `total_calls`, `degraded_count` and `degradation_rate`, so silence is measurable.
 
@@ -239,11 +257,14 @@ trace when you want it gone.
 
 ### Reviewing it
 
-`.agents/skills/telemetry-review/` is an agent skill (LLM-first) encoding the
+`telemetry-review` is an agent skill (LLM-first) encoding the
 evidence-driven loop: read `report`/`queries`, classify misses (corpus gap vs
 candidate generation vs ranking), then accept, maintain, or propose a change
 validated against the bench. Ask any session in this repo to "revisar telemetría"
-or "telemetry review" to run it.
+or "telemetry review" to run it. The canonical copy lives in the repository at
+`skills/telemetry-review/`; `./install.sh` installs it into the machine-local
+`.agents/skills/` (git-ignored agent state, so a worktree never drifts from the
+skill the agent actually loads).
 
 ## Benchmarks
 

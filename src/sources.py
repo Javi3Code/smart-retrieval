@@ -14,6 +14,19 @@ class EngramSource:
             self.db_path = os.path.expanduser(db_path)
         
         self._conn: Optional[sqlite3.Connection] = None
+        # Why the last read returned nothing. Cleared at the start of every
+        # read; only set when the read itself failed (unable to open the
+        # store, SQL error, row decoding). A legitimate empty result — an
+        # absent id, no matching candidates — leaves it None, so callers can
+        # tell "nothing found" from "the store is broken" without a raise.
+        # Format: "<kind>: <detail>" where kind is engram_unavailable (the
+        # store could not be opened at all) or engram_read_failed (an SQL or
+        # decoding failure inside a read).
+        self.last_error: Optional[str] = None
+
+    def _fail(self, kind: str, message: str) -> None:
+        """Record the cause of a failed read. Records only, never raises."""
+        self.last_error = f"{kind}: {message}"
 
     def is_available(self) -> bool:
         """
@@ -60,9 +73,14 @@ class EngramSource:
         natural-language query (the measured failure mode: the phrase must
         appear verbatim in title or content). Each term contributes a LIKE on
         title and content; more matching terms rank higher.
+
+        Never raises. Returns [] both when there are no matches and when the
+        read fails; the caller distinguishes the two through ``last_error``.
         """
+        self.last_error = None
         conn = self._get_connection()
         if conn is None:
+            self._fail("engram_unavailable", "could not open the database read-only")
             return []
 
         # Split on whitespace, keep alphanumeric core, drop noise words and
@@ -118,8 +136,36 @@ class EngramSource:
                 except (TypeError, ValueError):
                     r["keyword_score"] = 0.0
             return rows
-        except Exception:
+        except Exception as e:
+            self._fail("engram_read_failed", f"{type(e).__name__}: {e}")
             return []
+
+    def get(self, obs_id: int) -> Optional[Dict[str, Any]]:
+        """
+        Returns one observation by id, or None when absent or soft-deleted.
+
+        Read-only and parameterised, same table and same deleted_at filter as
+        candidates(); complements it with the single-row lookup find_related
+        needs to resolve an observation it was given by id. Never raises.
+        Returns None both for absent/soft-deleted ids and for failed reads;
+        the caller distinguishes the two through ``last_error``.
+        """
+        self.last_error = None
+        conn = self._get_connection()
+        if conn is None:
+            self._fail("engram_unavailable", "could not open the database read-only")
+            return None
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id, title, content FROM observations "
+                "WHERE id = ? AND deleted_at IS NULL",
+                (obs_id,),
+            )
+            return cursor.fetchone()
+        except Exception as e:
+            self._fail("engram_read_failed", f"{type(e).__name__}: {e}")
+            return None
 
     def __del__(self):
         if self._conn:

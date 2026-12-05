@@ -149,6 +149,16 @@ const findRelatedParams = Type.Object({
   top_k: Type.Optional(Type.Integer()),
 });
 
+const SMART_SEARCH_DESCRIPTION =
+  "Re-rank memory results by meaning (embeddings, rerank, calibrated fusion). Use it after mem_search on a broad or ambiguous topic, or when mem_search returned too many plausible hits and you need the best few. Its first stage is keyword LIKE over terms of 3+ chars, max 8 terms, no stemming or synonyms: pass 3-8 distinctive terms, not a sentence. Omit keyword_results to let it read Engram's candidate pool read-only, unless that is disabled in settings.";
+
+const SMART_SEARCH_PROMPT_SNIPPET = "smart_search: re-rank memories by meaning when keyword search is too broad";
+
+const FIND_RELATED_DESCRIPTION =
+  "Find memories semantically related to one observation. With a semantic provider available, give it obs_id and it resolves the observation and its candidate pool from Engram itself; pass content or corpus to supply your own instead. It returns an empty list when it has nothing to compare against — no semantic provider, an unknown observation, no candidates, or a failed Engram read or provider call — so an empty result is not proof that nothing related exists.";
+
+const FIND_RELATED_PROMPT_SNIPPET = "find_related: semantic neighbours of one memory after reading it, or before saving a topic";
+
 export default function register(pi: any): void {
   const file = settingsPath();
   const { settings, env } = loadSettings(file);
@@ -186,11 +196,9 @@ export default function register(pi: any): void {
   pi.registerTool({
     name: "smart_search",
     label: "Smart Search",
-    description:
-      "Rank memory candidates by meaning: cosine over embeddings plus rerank and calibrated fusion. " +
-      "Pass candidates from mem_search, or omit them to read Engram's store read-only.",
+    description: SMART_SEARCH_DESCRIPTION,
     parameters: smartSearchParams,
-    promptSnippet: "smart_search: semantic ranking over Engram memories",
+    promptSnippet: SMART_SEARCH_PROMPT_SNIPPET,
     execute: async (_id: string, params: Record<string, unknown>) => ({
       content: [{ type: "text", text: callBridge(bridge, file, "smart_search", params) }],
       details: {},
@@ -200,9 +208,9 @@ export default function register(pi: any): void {
   pi.registerTool({
     name: "find_related",
     label: "Find Related Memories",
-    description: "Discover memories semantically related to a given observation.",
+    description: FIND_RELATED_DESCRIPTION,
     parameters: findRelatedParams,
-    promptSnippet: "find_related: related memories by embedding similarity",
+    promptSnippet: FIND_RELATED_PROMPT_SNIPPET,
     execute: async (_id: string, params: Record<string, unknown>) => ({
       content: [{ type: "text", text: callBridge(bridge, file, "find_related", params) }],
       details: {},
