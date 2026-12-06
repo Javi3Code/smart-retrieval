@@ -257,9 +257,9 @@ Inspect and maintain it with the repo tool. `report` and `queries` describe
 by harness runs:
 
 ```bash
-python3 tools/telemetry_tool.py report                    # health over real calls (adds the real/test split)
+python3 tools/telemetry_tool.py report                    # health over real calls (real/test split + per-tool breakdown)
 python3 tools/telemetry_tool.py report --include-test     # fold test-tagged calls back in
-python3 tools/telemetry_tool.py queries                   # miss mining over real calls
+python3 tools/telemetry_tool.py queries                   # miss mining over real calls, every tool
 python3 tools/telemetry_tool.py queries --test            # miss mining over test calls only
 python3 tools/telemetry_tool.py paths                     # every telemetry file, with sizes
 python3 tools/telemetry_tool.py compact                   # dated compressed archive + truncate + purge
@@ -267,6 +267,13 @@ python3 tools/telemetry_tool.py prune --test              # preview: drop the te
 python3 tools/telemetry_tool.py prune --test --yes        # apply: remove test events from the live log
 python3 tools/telemetry_tool.py purge --yes               # remove every telemetry file
 ```
+
+`report` ends with one line per tool — calls, empty rate, degraded rate and
+p95 latency — so a healthy `smart_search` cannot mask a `find_related` that
+returns nothing. `queries` lists the groups of **every** tool, not just
+`smart_search`: the columns are `tool`, `calls`, `empty`, `degr`, `avg_ms`,
+and the group text (the query for `smart_search`, `obs:<id>` for
+`find_related`).
 
 `prune` rewrites the live log in place, dropping events matched by any of the
 given filters (OR semantics): `--test`, `--query SUBSTR` (case-insensitive

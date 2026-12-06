@@ -286,7 +286,8 @@ def report_stats(log_path: Any, include_test: bool = False) -> Dict[str, Any]:
     calls = len(selected)
     if not calls:
         return {"total_calls": 0, "days": 0,
-                "real_calls": len(real), "test_calls": len(test)}
+                "real_calls": len(real), "test_calls": len(test),
+                "per_tool": {}}
     degraded = sum(1 for e in selected if e.get("degraded"))
     empty = sum(1 for e in selected if not e.get("n_results"))
     latencies = [float(e.get("latency_ms", 0) or 0) for e in selected]
@@ -297,12 +298,30 @@ def report_stats(log_path: Any, include_test: bool = False) -> Dict[str, Any]:
         by_tool[str(e.get("tool", "?"))] += 1
     sorted_lat = sorted(latencies)
     p95 = sorted_lat[max(0, int(0.95 * len(sorted_lat)) - 1)]
+    # Additive per-tool breakdown over the same selection: the pooled rate can
+    # hide the tool that is actually failing (smart_search healthy while
+    # find_related returns nothing).
+    per_tool: Dict[str, Dict[str, Any]] = {}
+    for tool in by_tool:
+        tool_events = [e for e in selected if str(e.get("tool", "?")) == tool]
+        tool_lat = sorted(float(e.get("latency_ms", 0) or 0) for e in tool_events)
+        tool_empty = sum(1 for e in tool_events if not e.get("n_results"))
+        tool_degraded = sum(1 for e in tool_events if e.get("degraded"))
+        per_tool[tool] = {
+            "calls": len(tool_events),
+            "empty": tool_empty,
+            "degraded": tool_degraded,
+            "empty_rate": round(tool_empty / len(tool_events), 4),
+            "avg_latency_ms": int(round(sum(tool_lat) / len(tool_lat))),
+            "p95_latency_ms": int(round(tool_lat[max(0, int(0.95 * len(tool_lat)) - 1)])),
+        }
     return {
         "total_calls": calls,
         "real_calls": len(real),
         "test_calls": len(test),
         "days": len(days),
         "by_tool": dict(by_tool),
+        "per_tool": per_tool,
         "degraded_rate": round(degraded / calls, 4),
         "empty_rate": round(empty / calls, 4),
         "avg_latency_ms": round(sum(latencies) / len(latencies), 1),

@@ -6,8 +6,9 @@ Commands:
   report   Aggregate stats over the live log (default): does it work, how well,
            at what latency. Real events only by default; --include-test adds
            test-tagged (harness) calls. Always shows the real/test split.
-  queries  Top queries by call count / empty results (miss mining). Real
-           events only by default; --test shows only test-tagged calls.
+  queries  Top groups by call count / empty results across every tool (miss
+           mining). Real events only by default; --test shows only
+           test-tagged calls.
   paths    Show every telemetry file this install has left behind: live log,
            rotations, compact archives — with sizes.
   compact  Archive the live log into a dated compact file, truncate the live
@@ -127,6 +128,12 @@ def cmd_report(args):
     print()
     if stats.get("avg_top_score") is not None:
         print(f"top score: avg {stats['avg_top_score']}")
+    for tool, t in sorted((stats.get("per_tool") or {}).items(),
+                          key=lambda kv: (-kv[1]["calls"], kv[0])):
+        calls = t["calls"] or 1
+        print(f"  {tool}: {t['calls']} calls, {t['empty_rate'] * 100:.1f}% empty, "
+              f"{t['degraded'] / calls * 100:.1f}% degraded, "
+              f"p95 {t['p95_latency_ms']} ms")
     return 0
 
 
@@ -134,14 +141,14 @@ def cmd_queries(args):
     log = resolve_log(args.log)
     summary = telemetry.compact_jsonl(log, include_test=False,
                                       test_only=args.test)
-    groups = [g for g in summary["groups"].values() if g["tool"] == "smart_search"]
+    # Every tool is shown: dropping find_related hid the calls that were empty.
+    groups = list(summary["groups"].values())
     if not groups:
         which = "test" if args.test else "real"
-        print(f"no {which} smart_search events at {log}")
+        print(f"no {which} events at {log}")
         return 0
-    print(f"{'calls':>5} {'empty':>5} {'degr':>4} {'avg_ms':>7}  query"
-          "   [test-tagged events only]" if args.test else
-          f"{'calls':>5} {'empty':>5} {'degr':>4} {'avg_ms':>7}  query")
+    header = (f"{'tool':<12} {'calls':>5} {'empty':>5} {'degr':>4} {'avg_ms':>7}  group")
+    print(header + "   [test-tagged events only]" if args.test else header)
     def sort_key(g):
         if args.sort == "empty":
             return (g["empty"], g["calls"])
@@ -149,9 +156,9 @@ def cmd_queries(args):
             return (g["avg_latency_ms"], g["calls"])
         return (g["calls"],)
     for g in sorted(groups, key=sort_key, reverse=True)[: args.top]:
-        query = (g["group"][:60] + "…") if len(g["group"]) > 61 else g["group"]
-        print(f"{g['calls']:>5} {g['empty']:>5} {g['degraded']:>4} "
-              f"{g['avg_latency_ms']:>7.0f}  {query}")
+        group = (g["group"][:60] + "…") if len(g["group"]) > 61 else g["group"]
+        print(f"{g['tool']:<12} {g['calls']:>5} {g['empty']:>5} {g['degraded']:>4} "
+              f"{g['avg_latency_ms']:>7.0f}  {group}")
     return 0
 
 

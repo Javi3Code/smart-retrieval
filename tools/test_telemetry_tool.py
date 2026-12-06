@@ -162,7 +162,110 @@ class TestQueries:
 
 
 # ---------------------------------------------------------------------------
-# 4. prune
+# 4. per-tool visibility (queries covers every tool, report breaks down by tool)
+# ---------------------------------------------------------------------------
+
+def per_tool_log(tmp_path):
+    """One smart_search hit and one find_related miss: pooled empty rate 50%."""
+    return write_log(tmp_path, [
+        ev(query="smart-real", latency_ms=10.0, n_results=2),
+        {"ts": "2026-01-02T10:00:00Z", "tool": "find_related", "obs_id": 42,
+         "n_results": 0, "latency_ms": 0.0, "provider": "keyword"},
+    ])
+
+
+class TestPerToolQueries:
+    def test_queries_lists_every_tool_group(self, tmp_path):
+        log = per_tool_log(tmp_path)
+        r = run_tool(["queries"], log)
+        assert r.returncode == 0
+        assert "smart-real" in r.stdout          # smart_search group kept
+        assert "find_related" in r.stdout         # find_related group no longer dropped
+        assert "obs:42" in r.stdout               # group id as compact_jsonl derives it
+
+    def test_queries_header_has_tool_column_and_group_label(self, tmp_path):
+        log = per_tool_log(tmp_path)
+        r = run_tool(["queries"], log)
+        header = r.stdout.splitlines()[0]
+        assert header.split()[0] == "tool"
+        assert "group" in header
+        assert "query" not in header
+
+    def test_queries_no_events_message_is_not_tool_specific(self, tmp_path):
+        log = tmp_path / "events.jsonl"
+        log.write_text("", encoding="utf-8")
+        r = run_tool(["queries"], log)
+        assert r.returncode == 0
+        assert "no real events at" in r.stdout
+        assert "smart_search" not in r.stdout
+
+    def test_queries_sort_by_empty_spans_tools(self, tmp_path):
+        log = per_tool_log(tmp_path)
+        r = run_tool(["queries", "--sort", "empty", "--top", "1"], log)
+        assert r.returncode == 0
+        assert "find_related" in r.stdout
+        assert "smart-real" not in r.stdout
+
+
+class TestPerToolReport:
+    def test_report_per_tool_line_shows_tool_empty_rate(self, tmp_path):
+        log = per_tool_log(tmp_path)
+        r = run_tool(["report"], log)
+        assert r.returncode == 0
+        assert "50.0%" in r.stdout                     # pooled empty rate
+        line = [l for l in r.stdout.splitlines()
+                if l.strip().startswith("find_related:")]
+        assert len(line) == 1
+        assert "100.0% empty" in line[0]
+        assert "0.0% degraded" in line[0]
+        assert "p95" in line[0]
+
+    def test_report_stats_per_tool_breakdown(self, tmp_path):
+        import telemetry
+        log = per_tool_log(tmp_path)
+        stats = telemetry.report_stats(log)
+        assert stats["total_calls"] == 2
+        assert stats["empty_rate"] == pytest.approx(0.5)
+        fr = stats["per_tool"]["find_related"]
+        assert fr["calls"] == 1
+        assert fr["empty"] == 1
+        assert fr["empty_rate"] == 1.0
+        assert fr["degraded"] == 0
+        assert fr["avg_latency_ms"] == 0
+        assert fr["p95_latency_ms"] == 0
+        ss = stats["per_tool"]["smart_search"]
+        assert ss["calls"] == 1
+        assert ss["empty"] == 0
+        assert ss["empty_rate"] == 0.0
+
+    def test_report_stats_per_tool_respects_test_selection(self, tmp_path):
+        import telemetry
+        log = write_log(tmp_path, [
+            ev(query="real", n_results=1, latency_ms=10.0),
+            {"ts": "2026-01-02T10:00:00Z", "tool": "find_related", "obs_id": 7,
+             "n_results": 0, "latency_ms": 0.0, "provider": "keyword",
+             "test": True},
+        ])
+        real_stats = telemetry.report_stats(log)
+        assert list(real_stats["per_tool"]) == ["smart_search"]
+        assert real_stats["real_calls"] == 1 and real_stats["test_calls"] == 1
+        all_stats = telemetry.report_stats(log, include_test=True)
+        assert sorted(all_stats["per_tool"]) == ["find_related", "smart_search"]
+
+    def test_report_stats_empty_log_keeps_existing_shape(self, tmp_path):
+        import telemetry
+        log = tmp_path / "events.jsonl"
+        log.write_text("", encoding="utf-8")
+        stats = telemetry.report_stats(log)
+        assert stats["total_calls"] == 0
+        assert stats["days"] == 0
+        assert stats["real_calls"] == 0
+        assert stats["test_calls"] == 0
+        assert stats.get("per_tool", {}) == {}
+
+
+# ---------------------------------------------------------------------------
+# 5. prune
 # ---------------------------------------------------------------------------
 
 class TestPrune:
