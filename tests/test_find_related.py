@@ -827,3 +827,115 @@ def test_empty_reason_and_degraded_reason_are_different_axes(
     assert e["empty_reason"] == "content_unresolved"
     assert e["degraded_reason"] == "engram_unavailable"
     assert e["source"] == "none"
+
+
+# ---------------------------------------------------------------------------
+# D3/D4: a caller asking for zero results is an explainable empty, not a
+# provider failure, and the reason vocabulary is enforced rather than merely
+# documented. The pre-fix wrapper guessed "rankable inputs produced nothing, so
+# the provider must have died" and reported a false provider_error.
+# ---------------------------------------------------------------------------
+
+def test_related_reasons_is_a_closed_nine_member_vocabulary():
+    """The ninth member is added without renaming or reordering the other eight."""
+    assert SmartRetrieval.RELATED_REASONS == (
+        "content_unresolved",
+        "keyword_provider",
+        "no_candidates",
+        "no_corpus_content",
+        "empty_target_embedding",
+        "empty_corpus_embedding",
+        "only_self",
+        "provider_error",
+        "top_k_zero",
+    )
+
+
+def test_top_k_zero_never_calls_the_provider():
+    """top_k below 1 is decided before any embedding: nothing was attempted."""
+
+    class CountingProvider(FakeSemanticProvider):
+        def __init__(self):
+            self.embed_calls = []
+
+        def embed(self, texts):
+            self.embed_calls.append(list(texts))
+            return super().embed(texts)
+
+    provider = CountingProvider()
+    r = SmartRetrieval(provider=provider)
+    corpus = [{"id": 2, "title": "b", "content": "worktree dataset isolation"}]
+    assert r.find_related(obs_id=1, content=TARGET, corpus=corpus, top_k=0) == []
+    assert provider.embed_calls == [], "no provider call may happen for top_k=0"
+    assert r.related_diagnostics == {
+        "reason": "top_k_zero", "n_corpus": 1, "provider_called": False
+    }
+    # Negative widths mean the same thing; the contract is "below 1".
+    assert r.find_related(obs_id=1, content=TARGET, corpus=corpus, top_k=-3) == []
+    assert r.related_diagnostics["reason"] == "top_k_zero"
+
+
+def test_top_k_zero_is_not_a_degraded_provider_failure(
+    mcp_with_semantic, capsys, tmp_path
+):
+    """The verifier's reproduction: rankable inputs, top_k=0, and nothing failed."""
+    mcp, retriever = mcp_with_semantic
+    corpus = [
+        {"id": 50, "title": "a", "content": "worktree isolation study"},
+        {"id": 51, "title": "b", "content": "unrelated cooking recipe"},
+    ]
+    results, error = mcp.run_find_related(
+        obs_id=1, content=TARGET, corpus=corpus, top_k=0
+    )
+    assert results == []
+    assert error is None
+    assert retriever.related_diagnostics["reason"] == "top_k_zero"
+    assert retriever.related_diagnostics["provider_called"] is False
+
+    e = _last_event(tmp_path)
+    assert e["n_results"] == 0
+    assert e["empty_reason"] == "top_k_zero"
+    assert e["degraded"] is False
+    assert e["degraded_reason"] is None
+    assert e["degraded_reason"] != "provider_error"
+
+    captured = capsys.readouterr()
+    assert captured.err == "", (
+        f"a caller-requested empty must be quiet, got: {captured.err!r}"
+    )
+
+
+def test_genuine_provider_failure_still_degrades(
+    mcp_with_semantic, monkeypatch, capsys, tmp_path
+):
+    """The fix must not be 'never degrade': a dead provider is still provider_error."""
+    mcp, _ = mcp_with_semantic
+    monkeypatch.setattr(
+        mcp, "get_smart_retrieval",
+        lambda: SmartRetrieval(provider=ExplodingEmbedProvider()),
+    )
+    corpus = [{"id": 50, "title": "a", "content": "worktree isolation study"}]
+    results, error = mcp.run_find_related(obs_id=1, content=TARGET, corpus=corpus)
+    assert results == []
+    assert error is None
+
+    e = _last_event(tmp_path)
+    assert e["empty_reason"] == "provider_error"
+    assert e["degraded"] is True
+    assert e["degraded_reason"] == "provider_error"
+
+    lines = [l for l in capsys.readouterr().err.splitlines() if l.strip()]
+    assert len(lines) == 1, f"exactly one diagnostic line expected, got: {lines}"
+    assert "find_related" in lines[0]
+    assert "RuntimeError" in lines[0], "the type must be named, never the message"
+
+
+def test_empty_rejects_an_invented_reason():
+    """D4: the closed vocabulary is enforced, so no branch can invent a reason."""
+    r = SmartRetrieval(provider=FakeSemanticProvider())
+    r.related_diagnostics = {"reason": None, "n_corpus": 0, "provider_called": False}
+    with pytest.raises(ValueError, match="not_a_real_reason"):
+        r._empty("not_a_real_reason")
+    assert r.related_diagnostics["reason"] is None, (
+        "a rejected reason must not be recorded"
+    )

@@ -271,22 +271,6 @@ def run_find_related(
                         degraded_reason = "engram_read_failed"
                         log_error(f"find_related: Engram read failed ({detail})")
 
-    # A ranking or provider failure must be diagnosable, not silent. Where the
-    # error surfaces as an exception we log it directly; where the underlying
-    # call swallows it into an empty result, "explicit content plus a
-    # non-empty corpus with a rankable row returned nothing" is the signature:
-    # a healthy semantic provider with such inputs always ranks the rows
-    # (there is no similarity cutoff in ranking), so emptiness there means the
-    # provider or the ranking failed. The signature is only valid where
-    # embedding actually runs: a KeywordProvider legitimately returns [] from
-    # explicit inputs without ever embedding (find_related is semantic-only),
-    # so that case stays quiet.
-    rankable = (
-        can_rank
-        and content is not None
-        and bool(corpus)
-        and any(r.get("id") != obs_id for r in corpus)
-    )
     started = time.monotonic()
     try:
         results = retriever.find_related(obs_id, content=content, corpus=corpus, top_k=top_k)
@@ -294,19 +278,25 @@ def run_find_related(
         results = []
         degraded_reason = "provider_error"
         log_error(f"find_related: provider or ranking failed ({type(e).__name__}: {e})")
-    else:
-        if degraded_reason is None and rankable and not results:
-            degraded_reason = "provider_error"
-            log_error(
-                "find_related: provider or ranking failed: rankable inputs "
-                "produced an empty result"
-            )
     latency_ms = (time.monotonic() - started) * 1000.0
     # find_related records why it returned nothing (content_unresolved,
-    # no_candidates, only_self, ...). Without it the log could not tell an
-    # empty pool from a failed read: both showed n_results 0, n_corpus 0.
+    # no_candidates, only_self, top_k_zero, provider_error, ...). Without it the
+    # log could not tell an empty pool from a failed read: both showed
+    # n_results 0, n_corpus 0.
     diagnostics = getattr(retriever, "related_diagnostics", None) or {}
     empty_reason = diagnostics.get("reason") if not results else None
+
+    # The retriever's own diagnosis decides whether an empty event is degraded;
+    # guessing from "these inputs look rankable" marked a caller-requested
+    # top_k=0 as a provider failure. Only the diagnosis may name a failure, and
+    # an explainable empty is neither degraded nor loud. A degradation already
+    # established by the Engram read outranks this, so it is never overwritten.
+    if not results and degraded_reason is None and empty_reason == "provider_error":
+        degraded_reason = "provider_error"
+        log_error(
+            "find_related: provider or ranking failed "
+            f"({diagnostics.get('error_type', 'unknown')})"
+        )
     get_telemetry().log_event(
         telemetry.event_fields(
             tool="find_related",
