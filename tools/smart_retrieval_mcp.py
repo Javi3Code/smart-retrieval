@@ -275,6 +275,11 @@ def run_find_related(
                 "produced an empty result"
             )
     latency_ms = (time.monotonic() - started) * 1000.0
+    # find_related records why it returned nothing (content_unresolved,
+    # no_candidates, only_self, ...). Without it the log could not tell an
+    # empty pool from a failed read: both showed n_results 0, n_corpus 0.
+    diagnostics = getattr(retriever, "related_diagnostics", None) or {}
+    empty_reason = diagnostics.get("reason") if not results else None
     get_telemetry().log_event(
         telemetry.event_fields(
             tool="find_related",
@@ -287,6 +292,7 @@ def run_find_related(
             latency_ms=latency_ms,
             degraded=degraded_reason is not None,
             degraded_reason=degraded_reason,
+            empty_reason=empty_reason,
         )
     )
     return results, None

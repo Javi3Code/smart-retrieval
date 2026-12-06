@@ -201,3 +201,64 @@ class TestCompact:
         assert archives
         recs = [json.loads(l) for l in archives[0].read_text().strip().split("\n") if l]
         assert recs[0]["tool"] == "smart_search"
+
+
+class TestEventFieldsEmptyReason:
+    """T1 (S1, S3): empty_reason is additive — passed through when given,
+    omitted when None, and it never moves or renames an existing field."""
+
+    def test_empty_reason_is_passed_through(self):
+        fields = event_fields(
+            tool="find_related",
+            obs_id=42,
+            source="engram_db",
+            n_corpus=0,
+            results=[],
+            provider="nan",
+            latency_ms=0.0,
+            empty_reason="no_candidates",
+        )
+        assert fields["empty_reason"] == "no_candidates"
+        assert fields["source"] == "engram_db"
+        assert fields["n_results"] == 0
+
+    def test_empty_reason_is_omitted_when_none(self):
+        fields = event_fields(
+            tool="find_related",
+            obs_id=42,
+            source="engram_db",
+            n_corpus=20,
+            results=[{"similarity": 0.9}],
+            provider="nan",
+            latency_ms=12.0,
+        )
+        assert "empty_reason" not in fields
+
+    def test_existing_find_related_fields_are_unchanged(self):
+        """Backward compatibility: a reader that ignores empty_reason keeps working."""
+        base = event_fields(
+            tool="find_related",
+            obs_id=42,
+            source="candidates",
+            n_candidates=3,
+            n_corpus=3,
+            results=[{"similarity": 0.9}],
+            provider="nan",
+            latency_ms=12.0,
+        )
+        with_reason = event_fields(
+            tool="find_related",
+            obs_id=42,
+            source="candidates",
+            n_candidates=3,
+            n_corpus=3,
+            results=[],
+            provider="nan",
+            latency_ms=12.0,
+            empty_reason="only_self",
+        )
+        assert {k: v for k, v in with_reason.items() if k != "empty_reason"} == {
+            **base,
+            "n_results": 0,
+            "top_score": None,
+        }

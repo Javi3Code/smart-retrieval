@@ -633,3 +633,197 @@ def test_provider_failure_is_diagnosable(mcp_with_semantic, monkeypatch, capsys,
     assert e["degraded"] is True
     assert e["degraded_reason"] == "provider_error"
 
+
+
+# ---------------------------------------------------------------------------
+# T1 (S1, S3): every find_related call must leave an explainable diagnostic
+# behind. The live log showed five find_related empties with n_corpus 0, no
+# source and no reason — indistinguishable from a failed read. The reason
+# vocabulary below is closed; the tests pin each branch to exactly one reason
+# so a log reader can tell "nothing to compare against" from "the provider
+# died".
+# ---------------------------------------------------------------------------
+
+class EmptyEmbedProvider(FakeSemanticProvider):
+    """The embedding call succeeds and returns nothing at all."""
+
+    def embed(self, texts):
+        return []
+
+
+class TargetOnlyEmbedProvider(Provider):
+    """Embeds the target text only; every corpus text comes back unembedded."""
+
+    def embed(self, texts):
+        return [[1.0, 1.0] if "isolation" in t else [] for t in texts]
+
+    def rerank(self, query, docs):
+        return []
+
+    def is_available(self):
+        return True
+
+    def name(self):
+        return "target-only"
+
+
+class ExplodingEmbedProvider(FakeSemanticProvider):
+    def embed(self, texts):
+        raise RuntimeError("embeddings endpoint down at api.nan.builders")
+
+
+TARGET = "git worktree isolation notes"
+
+
+def test_successful_call_records_no_reason():
+    """reason None and provider_called True are the honest happy-path pair."""
+    r = SmartRetrieval(provider=FakeSemanticProvider())
+    corpus = [{"id": 2, "title": "b", "content": "worktree dataset isolation"}]
+    results = r.find_related(obs_id=1, content=TARGET, corpus=corpus)
+    assert results
+    assert r.related_diagnostics == {
+        "reason": None, "n_corpus": 1, "provider_called": True
+    }
+
+
+def test_content_unresolved_reason():
+    r = SmartRetrieval(provider=FakeSemanticProvider())
+    assert r.find_related(obs_id=1, content=None) == []
+    assert r.related_diagnostics == {
+        "reason": "content_unresolved", "n_corpus": 0, "provider_called": False
+    }
+    # n_corpus describes what was there to compare against, not what ran.
+    corpus = [{"id": 2, "content": "worktree dataset isolation"}]
+    assert r.find_related(obs_id=1, content=None, corpus=corpus) == []
+    assert r.related_diagnostics["reason"] == "content_unresolved"
+    assert r.related_diagnostics["n_corpus"] == 1
+
+
+def test_keyword_provider_reason():
+    """Semantic ranking is impossible: the reason is structural, not a failure."""
+    r = SmartRetrieval(provider=KeywordProvider())
+    corpus = [{"id": 2, "content": "test"}]
+    assert r.find_related(obs_id=1, content="test", corpus=corpus) == []
+    assert r.related_diagnostics == {
+        "reason": "keyword_provider", "n_corpus": 1, "provider_called": False
+    }
+
+
+def test_no_candidates_reason():
+    r = SmartRetrieval(provider=FakeSemanticProvider())
+    assert r.find_related(obs_id=1, content=TARGET, corpus=[]) == []
+    assert r.related_diagnostics["reason"] == "no_candidates"
+    assert r.related_diagnostics["n_corpus"] == 0
+    assert r.find_related(obs_id=1, content=TARGET, corpus=None) == []
+    assert r.related_diagnostics["reason"] == "no_candidates"
+
+
+def test_no_corpus_content_reason():
+    """A corpus of rows with no content is not a corpus."""
+    r = SmartRetrieval(provider=FakeSemanticProvider())
+    corpus = [{"id": 2, "title": "empty"}, {"id": 3, "content": ""}]
+    assert r.find_related(obs_id=1, content=TARGET, corpus=corpus) == []
+    assert r.related_diagnostics["reason"] == "no_corpus_content"
+    assert r.related_diagnostics["n_corpus"] == 2
+    assert r.related_diagnostics["provider_called"] is True
+
+
+def test_empty_target_embedding_reason():
+    r = SmartRetrieval(provider=EmptyEmbedProvider())
+    corpus = [{"id": 2, "content": "worktree dataset isolation"}]
+    assert r.find_related(obs_id=1, content=TARGET, corpus=corpus) == []
+    assert r.related_diagnostics["reason"] == "empty_target_embedding"
+    assert r.related_diagnostics["provider_called"] is True
+
+
+def test_empty_corpus_embedding_reason():
+    r = SmartRetrieval(provider=TargetOnlyEmbedProvider())
+    corpus = [
+        {"id": 2, "content": "worktree dataset"},
+        {"id": 3, "content": "cooking recipe"},
+    ]
+    assert r.find_related(obs_id=1, content=TARGET, corpus=corpus) == []
+    assert r.related_diagnostics["reason"] == "empty_corpus_embedding"
+    assert r.related_diagnostics["provider_called"] is True
+
+
+def test_only_self_reason():
+    r = SmartRetrieval(provider=FakeSemanticProvider())
+    corpus = [{"id": 1, "content": TARGET}]
+    assert r.find_related(obs_id=1, content=TARGET, corpus=corpus) == []
+    assert r.related_diagnostics["reason"] == "only_self"
+    assert r.related_diagnostics["n_corpus"] == 1
+
+
+def test_provider_error_records_type_never_message():
+    r = SmartRetrieval(provider=ExplodingEmbedProvider())
+    corpus = [{"id": 2, "content": "worktree dataset isolation"}]
+    assert r.find_related(obs_id=1, content=TARGET, corpus=corpus) == []
+    d = r.related_diagnostics
+    assert d["reason"] == "provider_error"
+    assert d["error_type"] == "RuntimeError"
+    assert d["provider_called"] is True
+    assert "embeddings endpoint down" not in str(d), "the message must never be recorded"
+
+
+def test_diagnostics_are_reset_on_every_call():
+    r = SmartRetrieval(provider=FakeSemanticProvider())
+    assert r.find_related(obs_id=1, content=None) == []
+    assert r.related_diagnostics["reason"] == "content_unresolved"
+    corpus = [{"id": 2, "title": "b", "content": "worktree dataset isolation"}]
+    assert r.find_related(obs_id=1, content=TARGET, corpus=corpus)
+    assert r.related_diagnostics["reason"] is None
+    assert "error_type" not in r.related_diagnostics
+
+
+# --- the reason reaches the telemetry event, and source is always a string ---
+
+def test_empty_event_carries_empty_reason_and_a_string_source(mcp_with_semantic, monkeypatch, tmp_path):
+    mcp, _ = mcp_with_semantic
+    monkeypatch.setattr(
+        mcp, "get_smart_retrieval", lambda: SmartRetrieval(provider=KeywordProvider())
+    )
+    results, error = mcp.run_find_related(obs_id=1)
+    assert error is None and results == []
+    e = _last_event(tmp_path)
+    assert e["n_results"] == 0
+    assert e["empty_reason"] == "keyword_provider"
+    assert isinstance(e["source"], str)
+    assert e["source"] == "none"
+
+
+def test_successful_event_has_no_empty_reason(mcp_with_semantic, tmp_path):
+    """Additive field: a non-empty result must not carry empty_reason at all."""
+    mcp, _ = mcp_with_semantic
+    results, error = mcp.run_find_related(obs_id=1)
+    assert error is None and results
+    e = _last_event(tmp_path)
+    assert "empty_reason" not in e
+    assert e["source"] == "engram_db"
+
+
+def test_empty_reason_no_candidates_after_a_fetched_empty_pool(
+    mcp_with_semantic, monkeypatch, tmp_path
+):
+    mcp, _ = mcp_with_semantic
+    monkeypatch.setattr(EngramSource, "candidates", lambda self, query, top_k=10: [])
+    results, error = mcp.run_find_related(obs_id=1)
+    assert error is None and results == []
+    e = _last_event(tmp_path)
+    assert e["empty_reason"] == "no_candidates"
+    assert e["source"] == "engram_db"
+    assert isinstance(e["source"], str)
+
+
+def test_empty_reason_and_degraded_reason_are_different_axes(
+    mcp_with_semantic, monkeypatch, tmp_path
+):
+    """S3: an unavailable store now says both why it was empty and that it failed."""
+    mcp, _ = mcp_with_semantic
+    monkeypatch.setattr(EngramSource, "is_available", lambda self: False)
+    results, error = mcp.run_find_related(obs_id=1)
+    assert error is None and results == []
+    e = _last_event(tmp_path)
+    assert e["empty_reason"] == "content_unresolved"
+    assert e["degraded_reason"] == "engram_unavailable"
+    assert e["source"] == "none"

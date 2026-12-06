@@ -144,6 +144,7 @@ def event_fields(
     n_corpus: Optional[int] = None,
     degraded: bool = False,
     degraded_reason: Optional[str] = None,
+    empty_reason: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build the canonical event payload for one tool invocation."""
     event: Dict[str, Any] = {
@@ -165,6 +166,10 @@ def event_fields(
         event["n_candidates"] = n_candidates
     if n_corpus is not None:
         event["n_corpus"] = n_corpus
+    if empty_reason is not None:
+        # Additive: present only when a call returned nothing, so readers that
+        # ignore it keep working and non-empty events keep their old shape.
+        event["empty_reason"] = empty_reason
 
     scores = [s for s in (_score_of(r) for r in results) if s is not None]
     event["top_score"] = round(max(scores), 4) if scores else None

@@ -56,6 +56,11 @@ class SmartRetrieval:
         # provider and had to settle for keyword ranking. Explicitly requested
         # providers (NAN_PROVIDER=keyword) are a choice, not a degradation.
         self._auto_fallback_reason: Optional[str] = None
+        # Filled by find_related() on every exit path: an empty return must be
+        # explainable, because "[] with no reason" is indistinguishable from a
+        # failed read in the telemetry log. Keys: reason, n_corpus,
+        # provider_called (+ error_type for provider_error).
+        self.related_diagnostics: Dict[str, Any] = {}
         self.provider = provider or self._auto_select_provider()
         self.fusion = fusion or WeightedFusion()
         self.store = store or EmbeddingStore()
@@ -243,6 +248,19 @@ class SmartRetrieval:
                 for r in keyword_results
             ]
 
+    # The closed reason vocabulary find_related() reports. Anything outside it
+    # would make the log unqueryable, so new branches must reuse a name here.
+    RELATED_REASONS = (
+        "content_unresolved",
+        "keyword_provider",
+        "no_candidates",
+        "no_corpus_content",
+        "empty_target_embedding",
+        "empty_corpus_embedding",
+        "only_self",
+        "provider_error",
+    )
+
     def find_related(
         self, 
         obs_id: int, 
@@ -252,23 +270,51 @@ class SmartRetrieval:
     ) -> List[Dict[str, Any]]:
         """
         Auto-discover semantically related memories.
+
+        Every exit path leaves ``related_diagnostics`` filled (see
+        ``_related_empty``), so a caller can record *why* the result was empty
+        instead of guessing. The return contract is unchanged: an empty list.
         """
-        if content is None or isinstance(self.provider, KeywordProvider):
+        self.related_diagnostics = {
+            "reason": None,
+            "n_corpus": len(corpus) if corpus else 0,
+            "provider_called": False,
+        }
+
+        def _empty(reason: str, error_type: Optional[str] = None) -> List[Dict[str, Any]]:
+            self.related_diagnostics["reason"] = reason
+            if error_type is not None:
+                # The type name identifies the failure; the message may carry
+                # endpoints, payloads or credentials and must never be stored.
+                self.related_diagnostics["error_type"] = error_type
             return []
 
+        # A KeywordProvider can never rank a semantic neighbourhood, and there
+        # is nothing to embed without content: both are structural, not failures.
+        if isinstance(self.provider, KeywordProvider):
+            return _empty("keyword_provider")
+        if content is None:
+            return _empty("content_unresolved")
+
         try:
+            # Past this point a provider call is attempted, successful or not.
+            self.related_diagnostics["provider_called"] = True
             target_vecs = self.store.vectors(self.provider, [content])
-            if not target_vecs:
-                return []
+            if not target_vecs or not target_vecs[0]:
+                return _empty("empty_target_embedding")
             target_vec = target_vecs[0]
 
             corpus_contents = [r.get("content", "") for r in corpus] if corpus else []
             if not corpus_contents:
-                return []
-            
+                return _empty("no_candidates")
+            if not any(corpus_contents):
+                return _empty("no_corpus_content")
+
             corpus_vecs = self.store.vectors(self.provider, corpus_contents)
-            if not corpus_vecs:
-                return []
+            # An all-empty corpus embedding ranks nothing: reporting it as a
+            # neighbourhood of 0.0 similarities would invent a result.
+            if not corpus_vecs or all(not vec for vec in corpus_vecs):
+                return _empty("empty_corpus_embedding")
 
             related = []
             for i, r in enumerate(corpus):
@@ -283,11 +329,15 @@ class SmartRetrieval:
                     "similarity": sim
                 })
 
+            if not related:
+                # Every candidate was the observation itself.
+                return _empty("only_self")
+
             related.sort(key=lambda x: x["similarity"], reverse=True)
             return related[:top_k]
 
-        except Exception:
-            return []
+        except Exception as e:
+            return _empty("provider_error", type(e).__name__)
 
     def stats(self) -> Dict[str, Any]:
         return {
