@@ -12,6 +12,33 @@ if _SRC not in sys.path:
 
 import telemetry
 
+# Embeddings live next to telemetry, in the one state directory this project
+# owns. Without a disk cache every new MCP process re-embeds the whole corpus:
+# measured find_related latencies of 6.6 s / 7.4 s / 16 s / 18.9 s for a
+# 20-document corpus against 1.8-3.2 s for a 10-candidate smart_search.
+DEFAULT_CACHE_PATH = "~/.engram/smart-retrieval/embeddings.json"
+
+# NAN_CACHE_PATH is authoritative when set. These two values (case-insensitive,
+# surrounding whitespace ignored) mean "in-memory only, write no file at all".
+# Use them to get a cold, uncached run on purpose.
+CACHE_DISABLE_VALUES = ("-", "off")
+
+
+def resolve_cache_path(env_value: Optional[str]) -> Optional[str]:
+    """Turn the NAN_CACHE_PATH value into the store's cache_path argument.
+
+    unset or blank  -> the default on-disk cache under ~/.engram/smart-retrieval/
+    a path          -> that path, verbatim
+    "-" or "off"   -> None: in-memory only, no file is created or read
+    """
+    value = (env_value or "").strip()
+    if not value:
+        return os.path.expanduser(DEFAULT_CACHE_PATH)
+    if value.lower() in CACHE_DISABLE_VALUES:
+        return None
+    return value
+
+
 SMART_SEARCH_DESCRIPTION = "Re-rank memory results by meaning (embeddings, rerank, calibrated fusion). Use it after mem_search on a broad or ambiguous topic, or when mem_search returned too many plausible hits and you need the best few. Its first stage is keyword LIKE over terms of 3+ chars, max 8 terms, no stemming or synonyms: pass 3-8 distinctive terms, not a sentence. Omit keyword_results to let it read Engram's candidate pool read-only, unless that is disabled in settings."
 FIND_RELATED_DESCRIPTION = "Find memories semantically related to one observation. With a semantic provider available, give it obs_id and it resolves the observation and its candidate pool from Engram itself; pass content or corpus to supply your own instead. It returns an empty list when it has nothing to compare against — no semantic provider, an unknown observation, no candidates, or a failed Engram read or provider call — so an empty result is not proof that nothing related exists."
 
@@ -37,7 +64,7 @@ def get_smart_retrieval():
     fusion_name = os.environ.get("NAN_FUSION", "weighted")
     rerank_depth = int(os.environ.get("NAN_RERANK_DEPTH", "20"))
     top_k = int(os.environ.get("NAN_TOP_K", "10"))
-    cache_path = os.environ.get("NAN_CACHE_PATH")
+    cache_path = resolve_cache_path(os.environ.get("NAN_CACHE_PATH"))
     engram_db = os.environ.get("NAN_ENGRAM_DB")
     
     # Determine Provider

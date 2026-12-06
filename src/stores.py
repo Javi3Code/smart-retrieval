@@ -26,18 +26,45 @@ class EmbeddingStore:
         self._load_cache()
 
     def _load_cache(self) -> None:
-        if self.cache_path and self.cache_path.exists():
-            try:
-                with open(self.cache_path, "r", encoding="utf-8") as f:
-                    self._cache = json.load(f)
-            except (json.JSONDecodeError, IOError):
-                self._cache = {}
+        """Load the cache, or start empty when it cannot be read.
 
-    def _save_cache(self) -> None:
+        The cache is a pure optimisation: an unreadable, corrupt, or wrongly
+        shaped file is an empty cache, never an error in the retrieval path,
+        and never a message on stdout (which carries the MCP protocol).
+        """
         if not self.cache_path:
             return
-        with open(self.cache_path, "w", encoding="utf-8") as f:
-            json.dump(self._cache, f, indent=2)
+        try:
+            with open(self.cache_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+        except (OSError, ValueError):
+            # OSError covers missing file, permission denied, a directory in the
+            # way; ValueError covers JSONDecodeError and undecodable bytes.
+            self._cache = {}
+            return
+        if isinstance(loaded, dict):
+            self._cache = loaded
+        else:
+            self._cache = {}
+
+    def _save_cache(self) -> None:
+        """Persist the cache, tolerating any write failure.
+
+        Keys stay content-addressed -- sha256(f"{model}:{text}") -- so an entry
+        can never go stale for the same text and model and no TTL or size cap
+        is needed. A failed write costs only a future re-embed, and by contract
+        it must not raise into the retrieval path.
+        """
+        if not self.cache_path:
+            return
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.cache_path, "w", encoding="utf-8") as f:
+                json.dump(self._cache, f, indent=2)
+        except OSError:
+            # Read-only volume, path blocked by a file, disk full: keep serving
+            # from memory instead of failing the search.
+            pass
 
     def _compute_hash(self, model: str, text: str) -> str:
         return hashlib.sha256(f"{model}:{text}".encode("utf-8")).hexdigest()

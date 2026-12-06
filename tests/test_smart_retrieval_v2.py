@@ -242,3 +242,146 @@ def test_retries_are_bounded_and_still_surface():
             assert exc.code == 429
 
     assert calls["n"] == 3, f"expected 1 initial + 2 retries, saw {calls['n']}"
+
+
+# --- T3: the embedding cache must survive a process restart -----------------
+#
+# Measured: find_related on a 20-document corpus took 6.6-18.9 s in the live
+# log because every new MCP process re-embedded the whole corpus. These tests
+# pin an on-disk, content-addressed cache and its failure modes. Every path is
+# a tmp_path: no test reads or writes the real ~/.engram/ state directory.
+
+_TOOLS = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tools"))
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+import smart_retrieval_mcp
+
+
+class _CountingProvider:
+    """Deterministic stand-in that records how often it was asked to embed."""
+
+    def __init__(self):
+        self.embed_calls = 0
+        self.texts = 0
+
+    def name(self):
+        return "counting"
+
+    def is_available(self):
+        return True
+
+    def embed(self, texts):
+        self.embed_calls += 1
+        self.texts += len(texts)
+        return [[float(len(t)), 0.25] for t in texts]
+
+    def rerank(self, query, docs):
+        return [{"index": i, "score": 0.0} for i in range(len(docs))]
+
+
+def test_second_process_does_not_re_embed_with_disk_cache(tmp_path):
+    """The decisive case: a fresh store on the same path embeds nothing."""
+    import json
+
+    cache_file = str(tmp_path / "embeddings.json")
+    corpus = [f"memory number {i}" for i in range(20)]
+
+    p1 = _CountingProvider()
+    store1 = EmbeddingStore(cache_path=cache_file)
+    first = store1.vectors(p1, corpus)
+    assert p1.embed_calls == 1
+    assert p1.texts == 20
+    assert json.loads(open(cache_file, encoding="utf-8").read())
+
+    # A new EmbeddingStore is exactly what a new MCP process builds: same path,
+    # empty in-memory state.
+    p2 = _CountingProvider()
+    store2 = EmbeddingStore(cache_path=cache_file)
+    second = store2.vectors(p2, corpus)
+
+    assert p2.embed_calls == 0, "a warm cache must not call the provider at all"
+    assert p2.texts == 0
+    assert second == first
+    assert store2.stats() == {"hits": 20, "misses": 0, "size": 20}
+
+
+def test_corrupt_cache_file_is_an_empty_cache(tmp_path, capsys):
+    """Invalid JSON must degrade to an empty cache, silently on stdout."""
+    import json
+
+    cache_file = tmp_path / "embeddings.json"
+    cache_file.write_text("{not json at all", encoding="utf-8")
+
+    store = EmbeddingStore(cache_path=str(cache_file))
+    assert store.stats()["size"] == 0
+
+    provider = _CountingProvider()
+    assert store.vectors(provider, ["hola"]) == [[4.0, 0.25]]
+    assert provider.embed_calls == 1
+    assert json.loads(cache_file.read_text(encoding="utf-8")), "cache must repair itself"
+    assert capsys.readouterr().out == ""
+
+
+def test_unreadable_cache_file_is_an_empty_cache(tmp_path):
+    """A path that cannot be opened (a directory) is an empty cache, not a crash."""
+    cache_path = tmp_path / "cache.json"
+    cache_path.mkdir()
+
+    store = EmbeddingStore(cache_path=str(cache_path))
+    assert store.stats()["size"] == 0
+    # Saving there fails too; the retrieval path must not see the exception.
+    assert store.vectors(_CountingProvider(), ["x"]) == [[1.0, 0.25]]
+
+
+def test_missing_cache_parent_directory_is_created(tmp_path):
+    import json
+
+    cache_file = tmp_path / "nested" / "deeper" / "embeddings.json"
+    store = EmbeddingStore(cache_path=str(cache_file))
+    store.vectors(_CountingProvider(), ["a", "b"])
+
+    assert cache_file.is_file()
+    assert len(json.loads(cache_file.read_text(encoding="utf-8"))) == 2
+
+
+def test_cache_save_failure_never_raises(tmp_path):
+    """A read-only / impossible target must not break retrieval."""
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x", encoding="utf-8")
+
+    store = EmbeddingStore(cache_path=str(blocker / "embeddings.json"))
+    assert store.vectors(_CountingProvider(), ["q"]) == [[1.0, 0.25]]
+
+
+def test_in_memory_store_still_caches_without_touching_disk(tmp_path, monkeypatch):
+    """PRESERVE: cache_path=None keeps working and writes no file."""
+    monkeypatch.chdir(tmp_path)
+    provider = _CountingProvider()
+    store = EmbeddingStore(cache_path=None)
+
+    store.vectors(provider, ["same text"])
+    store.vectors(provider, ["same text"])
+
+    assert provider.embed_calls == 1
+    assert store.stats() == {"hits": 1, "misses": 1, "size": 1}
+    assert list(tmp_path.iterdir()) == [], "an in-memory store must write nothing"
+
+
+def test_cache_path_resolution_unset_uses_engram_state_dir():
+    expected = os.path.join(
+        os.path.expanduser("~"), ".engram", "smart-retrieval", "embeddings.json"
+    )
+    assert smart_retrieval_mcp.resolve_cache_path(None) == expected
+    assert smart_retrieval_mcp.resolve_cache_path("") == expected
+    assert smart_retrieval_mcp.resolve_cache_path("   ") == expected
+
+
+def test_cache_path_resolution_explicit_path_wins(tmp_path):
+    explicit = str(tmp_path / "elsewhere" / "cache.json")
+    assert smart_retrieval_mcp.resolve_cache_path(explicit) == explicit
+
+
+def test_cache_path_resolution_disable_value_means_in_memory():
+    for value in ("-", "off", "OFF", " Off ", "OFF\n"):
+        assert smart_retrieval_mcp.resolve_cache_path(value) is None, value
