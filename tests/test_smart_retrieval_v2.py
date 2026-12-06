@@ -354,6 +354,125 @@ def test_cache_save_failure_never_raises(tmp_path):
     assert store.vectors(_CountingProvider(), ["q"]) == [[1.0, 0.25]]
 
 
+class _OfflineNaNProvider(NaNProvider):
+    """NaNProvider with the network call replaced by a model-dependent vector."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.embed_calls = 0
+
+    def embed(self, texts):
+        self.embed_calls += 1
+        # Different embedding models produce different vector spaces, so the same
+        # text legitimately gets a different vector. No network call happens.
+        scale = 1.0 if self.embed_model == "qwen3-embedding" else 2.0
+        return [[scale * len(t)] for t in texts]
+
+
+def test_different_embedding_model_re_embeds_instead_of_reusing_old_vectors(
+    tmp_path, monkeypatch
+):
+    """D1: the cache key must identify the embedding function, not the class.
+
+    A store warmed by one NaN model must not answer for another: the provider
+    name is "nan" for every model, so a name-based key serves stale vectors.
+    """
+    cache_file = str(tmp_path / "embeddings.json")
+    monkeypatch.setenv("NAN_API_KEY", "test-key")
+
+    monkeypatch.setenv("NAN_EMBED_MODEL", "qwen3-embedding")
+    p_old = _OfflineNaNProvider()
+    store_old = EmbeddingStore(cache_path=cache_file)
+    assert store_old.vectors(p_old, ["hola"]) == [[4.0]]
+    assert os.path.isfile(cache_file), "the first model's cache is already on disk"
+
+    monkeypatch.setenv("NAN_EMBED_MODEL", "qwen3-embedding-v2")
+    p_new = _OfflineNaNProvider()
+    assert p_new.name() == p_old.name() == "nan", "the two models share a provider name"
+
+    store_new = EmbeddingStore(cache_path=cache_file)
+    vectors = store_new.vectors(p_new, ["hola"])
+
+    assert p_new.embed_calls == 1, "a new model must embed, never reuse the old vectors"
+    assert vectors == [[8.0]], "the second model's vector, not the first model's"
+    assert store_new.stats() == {"hits": 0, "misses": 1, "size": 2}
+
+
+def test_fingerprint_covers_model_and_base_url(monkeypatch):
+    """D1: everything that changes the vector space is part of the identity."""
+    monkeypatch.setenv("NAN_API_KEY", "test-key")
+    monkeypatch.setenv("NAN_EMBED_MODEL", "qwen3-embedding")
+    monkeypatch.setenv("NAN_BASE_URL", "https://one.example/v1")
+    base = _OfflineNaNProvider().fingerprint()
+
+    monkeypatch.setenv("NAN_EMBED_MODEL", "qwen3-embedding-v2")
+    assert _OfflineNaNProvider().fingerprint() != base, "the model id is part of the key"
+
+    monkeypatch.setenv("NAN_EMBED_MODEL", "qwen3-embedding")
+    monkeypatch.setenv("NAN_BASE_URL", "https://two.example/v1")
+    assert _OfflineNaNProvider().fingerprint() != base, "the base URL is part of the key"
+
+    # A provider that does not override fingerprint() keeps today's behaviour.
+    assert KeywordProvider().fingerprint() == KeywordProvider().name()
+
+    # A third-party provider with no fingerprint() at all is keyed by name().
+    plain = _CountingProvider()
+    assert not hasattr(plain, "fingerprint")
+    in_memory = EmbeddingStore(cache_path=None)
+    in_memory.vectors(plain, ["same"])
+    in_memory.vectors(plain, ["same"])
+    assert plain.embed_calls == 1
+
+    generic = OpenAIProvider(api_key="k", base_url="https://one.example/v1")
+    same = OpenAIProvider(api_key="k", base_url="https://one.example/v1")
+    other_model = OpenAIProvider(
+        api_key="k", base_url="https://one.example/v1", embed_model="text-embedding-3-large"
+    )
+    other_url = OpenAIProvider(api_key="k", base_url="https://two.example/v1")
+    assert generic.fingerprint() == same.fingerprint()
+    assert generic.fingerprint() != other_model.fingerprint()
+    assert generic.fingerprint() != other_url.fingerprint()
+
+
+def test_unserialisable_vector_never_breaks_the_retrieval_path(tmp_path):
+    """D2: serialisation failures are swallowed, exactly like filesystem ones."""
+    import json
+
+    cache_file = tmp_path / "embeddings.json"
+    store = EmbeddingStore(cache_path=str(cache_file))
+    store.vectors(_CountingProvider(), ["cached"])
+    before = json.loads(cache_file.read_text(encoding="utf-8"))
+
+    broken = [object()]
+
+    class _OneShotProvider(_CountingProvider):
+        def embed(self, texts):
+            self.embed_calls += 1
+            self.texts += len(texts)
+            return broken
+
+    vectors = store.vectors(_OneShotProvider(), ["not json serialisable"])
+
+    assert vectors == broken, "the vectors are still returned to the caller"
+    assert json.loads(cache_file.read_text(encoding="utf-8")) == before, (
+        "the previous cache file is neither truncated nor replaced"
+    )
+
+
+def test_save_is_atomic_and_leaves_no_temporary_file(tmp_path):
+    """D2: a save replaces the file atomically and cleans up after itself."""
+    import json
+
+    cache_file = tmp_path / "embeddings.json"
+    store = EmbeddingStore(cache_path=str(cache_file))
+    store.vectors(_CountingProvider(), ["a", "b"])
+
+    assert json.loads(cache_file.read_text(encoding="utf-8"))
+    assert [p.name for p in tmp_path.iterdir()] == ["embeddings.json"], (
+        "no temporary file may be left behind"
+    )
+
+
 def test_in_memory_store_still_caches_without_touching_disk(tmp_path, monkeypatch):
     """PRESERVE: cache_path=None keeps working and writes no file."""
     monkeypatch.chdir(tmp_path)

@@ -34,6 +34,18 @@ class Provider(ABC):
         """Human-readable provider name."""
         pass
 
+    def fingerprint(self) -> str:
+        """Identity of the embedding function, for content-addressed caching.
+
+        ``name()`` is a class-level label: two NaN requests to different models
+        still say "nan". A cache keyed by that serves one model's vectors for
+        another, which is a wrong answer, not a slow one. Providers whose vector
+        space depends on configuration (model id, endpoint) must override this
+        to include everything that changes the vectors. The default preserves
+        the historical ``name()`` key for providers that have no such knobs.
+        """
+        return self.name()
+
 
 class NaNProvider(Provider):
     """
@@ -155,6 +167,10 @@ class NaNProvider(Provider):
     def name(self) -> str:
         return "nan"
 
+    def fingerprint(self) -> str:
+        """Model id and endpoint, because both change the vector space."""
+        return f"{self.name()}:{self.embed_model}:{self.base_url}"
+
 
 class KeywordProvider(Provider):
     """
@@ -242,3 +258,7 @@ class OpenAIProvider(Provider):
 
     def name(self) -> str:
         return "openai"
+
+    def fingerprint(self) -> str:
+        """Same generic client, env-configurable model and base URL."""
+        return f"{self.name()}:{self.embed_model}:{self.base_url}"

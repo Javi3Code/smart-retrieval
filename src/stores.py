@@ -48,36 +48,63 @@ class EmbeddingStore:
             self._cache = {}
 
     def _save_cache(self) -> None:
-        """Persist the cache, tolerating any write failure.
+        """Persist the cache atomically, tolerating any write failure.
 
-        Keys stay content-addressed -- sha256(f"{model}:{text}") -- so an entry
-        can never go stale for the same text and model and no TTL or size cap
-        is needed. A failed write costs only a future re-embed, and by contract
-        it must not raise into the retrieval path.
+        Keys are content-addressed by the provider's ``fingerprint()`` (see
+        ``_identity``), so an entry can never go stale for the same text and
+        the same embedding function, and no TTL or size cap is needed.
+
+        Two guarantees, both load-bearing for the retrieval path:
+
+        * the write goes to a temporary file in the same directory and is moved
+          into place with ``os.replace``, so a concurrent reader sees either
+          the previous cache or the new one, never a half-written file;
+        * nothing raises. A failed write costs only a future re-embed, and
+          an unserialisable vector is a failed write like any other.
         """
         if not self.cache_path:
             return
+        # Same directory (a rename across filesystems is not atomic) and a name
+        # no reader will mistake for the cache itself.
+        temp_path = self.cache_path.with_name(f".{self.cache_path.name}.{os.getpid()}.tmp")
         try:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.cache_path, "w", encoding="utf-8") as f:
+            with open(temp_path, "w", encoding="utf-8") as f:
                 json.dump(self._cache, f, indent=2)
-        except OSError:
-            # Read-only volume, path blocked by a file, disk full: keep serving
-            # from memory instead of failing the search.
-            pass
+            os.replace(temp_path, self.cache_path)
+        except (OSError, TypeError, ValueError):
+            # Read-only volume, path blocked by a file, disk full, or a vector
+            # json cannot encode: keep serving from memory instead of failing
+            # the search, and leave no debris behind.
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
 
     def _compute_hash(self, model: str, text: str) -> str:
         return hashlib.sha256(f"{model}:{text}".encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _identity(provider: Any) -> str:
+        """The part of the key that identifies the embedding function itself.
+
+        ``fingerprint()`` is opt-in: third-party providers that only implement
+        ``name()`` keep working with the historical key, and a provider whose
+        fingerprint is not a usable string falls back the same way rather than
+        poisoning the cache with an unstable key.
+        """
+        fingerprint = getattr(provider, "fingerprint", None)
+        if callable(fingerprint):
+            value = fingerprint()
+            if isinstance(value, str) and value:
+                return value
+        return provider.name()
 
     def vectors(self, provider: Any, texts: List[str]) -> List[List[float]]:
         """
         Returns vectors for given texts, using cache if available.
         """
-        model_name = provider.name() # or model if provider allows
-        # The spec says sha256(model + text). 
-        # We use provider.name() as the model identifier for the hash.
-        # In NaNProvider, we might want to be more specific if we knew the model.
-        # But for the hash, provider.name() is a good enough proxy for the 'model' part.
+        model_name = self._identity(provider)
 
         results: List[List[float]] = []
         missing_indices: List[int] = []
