@@ -18,15 +18,30 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-__all__ = ["Telemetry", "NullTelemetry", "get_telemetry", "event_fields",
-           "report_stats", "compact_jsonl", "write_compact_archive"]
+__all__ = ["Telemetry", "NullTelemetry", "get_telemetry", "is_test_mode",
+           "event_fields", "report_stats", "compact_jsonl", "prune_events",
+           "write_compact_archive"]
 
 QUERY_MAX_LEN = 200
 DEFAULT_MAX_BYTES = 1 * 1024 * 1024  # 1 MiB live log before rotation
+TEST_MODE_ENV = "NAN_TELEMETRY_MODE"
 
 
 def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def is_test_mode(env: Optional[Dict[str, str]] = None) -> bool:
+    """True when events should be tagged ``test``.
+
+    ``NAN_TELEMETRY_MODE=test`` (case-insensitive) marks harness/test runs so
+    they can be pruned from the log later. Anything else, including unset,
+    is a real call. Read at call time, never at import time, because the
+    value is a per-process property (the MCP resolves env per call).
+    """
+    if env is None:
+        env = os.environ
+    return str(env.get(TEST_MODE_ENV, "")).strip().lower() == "test"
 
 
 class NullTelemetry:
@@ -61,6 +76,7 @@ class Telemetry(NullTelemetry):
         try:
             record = dict(event)
             record.setdefault("ts", _utcnow_iso())
+            record.setdefault("test", is_test_mode())
             line = json.dumps(record, ensure_ascii=False)
             directory = os.path.dirname(self.path)
             if directory:
@@ -196,9 +212,26 @@ def _day_of(event: Dict[str, Any]) -> str:
     return ts[:10] if isinstance(ts, str) and ts[:2] == "20" else "unknown"
 
 
-def compact_jsonl(log_path: Any) -> Dict[str, Any]:
-    """Aggregate events into per-(day, group) summaries."""
+def _split_test(events: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Old events without a ``test`` field are treated as real (additive schema)."""
+    real = [e for e in events if not e.get("test")]
+    test = [e for e in events if e.get("test")]
+    return real, test
+
+
+def compact_jsonl(log_path: Any, include_test: bool = False,
+                  test_only: bool = False) -> Dict[str, Any]:
+    """Aggregate events into per-(day, group) summaries.
+
+    By default only real events are aggregated; pass ``test_only`` for the
+    test-tagged ones or ``include_test`` for everything.
+    """
     events = _read_events(log_path)
+    real, test = _split_test(events)
+    if test_only:
+        events = test
+    elif not include_test:
+        events = real
     groups: Dict[Tuple[str, str], Dict[str, Any]] = {}
     days = set()
     for e in events:
@@ -235,24 +268,34 @@ def compact_jsonl(log_path: Any) -> Dict[str, Any]:
     return {"days": len(days), "day_range": sorted(days), "groups": out_groups}
 
 
-def report_stats(log_path: Any) -> Dict[str, Any]:
-    """Human-level stats over the live log: does it work, and how well?"""
+def report_stats(log_path: Any, include_test: bool = False) -> Dict[str, Any]:
+    """Human-level stats over the live log: does it work, and how well?
+
+    By default the stats describe real events only; ``include_test`` folds
+    the test-tagged ones back in. ``real_calls``/``test_calls`` always
+    describe the full log so callers can show the split.
+    """
     events = _read_events(log_path)
-    calls = len(events)
+    real, test = _split_test(events)
+    selected = events if include_test else real
+    calls = len(selected)
     if not calls:
-        return {"total_calls": 0, "days": 0}
-    degraded = sum(1 for e in events if e.get("degraded"))
-    empty = sum(1 for e in events if not e.get("n_results"))
-    latencies = [float(e.get("latency_ms", 0) or 0) for e in events]
-    scores = [float(e["top_score"]) for e in events if e.get("top_score") is not None]
-    days = {_day_of(e) for e in events}
+        return {"total_calls": 0, "days": 0,
+                "real_calls": len(real), "test_calls": len(test)}
+    degraded = sum(1 for e in selected if e.get("degraded"))
+    empty = sum(1 for e in selected if not e.get("n_results"))
+    latencies = [float(e.get("latency_ms", 0) or 0) for e in selected]
+    scores = [float(e["top_score"]) for e in selected if e.get("top_score") is not None]
+    days = {_day_of(e) for e in selected}
     by_tool: Dict[str, int] = defaultdict(int)
-    for e in events:
+    for e in selected:
         by_tool[str(e.get("tool", "?"))] += 1
     sorted_lat = sorted(latencies)
     p95 = sorted_lat[max(0, int(0.95 * len(sorted_lat)) - 1)]
     return {
         "total_calls": calls,
+        "real_calls": len(real),
+        "test_calls": len(test),
         "days": len(days),
         "by_tool": dict(by_tool),
         "degraded_rate": round(degraded / calls, 4),
@@ -261,6 +304,97 @@ def report_stats(log_path: Any) -> Dict[str, Any]:
         "p95_latency_ms": round(p95, 1),
         "avg_top_score": round(sum(scores) / len(scores), 4) if scores else None,
     }
+
+
+def _parse_ts(value: Any) -> Optional[datetime]:
+    """Parse a record ``ts`` (or a filter date) into an aware UTC datetime."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    v = value.strip()
+    if v.endswith("Z"):
+        v = v[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(v)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def prune_events(log_path: Any, test: bool = False,
+                 query_substring: Optional[str] = None,
+                 obs_id: Optional[int] = None,
+                 before: Optional[str] = None,
+                 dry_run: bool = True) -> Dict[str, Any]:
+    """Drop matching events from the live log, rewriting it in place.
+
+    Filters are combinable with OR semantics: an event is dropped when any
+    given filter matches. Lines that are not valid JSON (truncated last
+    line, garbage) are preserved verbatim and never dropped. With
+    ``dry_run`` nothing is written; the result describes what would happen.
+    """
+    path = _expand(log_path)
+    if not path or not os.path.exists(path):
+        raise FileNotFoundError(f"no live log at {path}")
+    with open(path, "r", encoding="utf-8") as f:
+        raw_lines = f.readlines()
+    size_before = os.path.getsize(path)
+    before_dt = _parse_ts(before) if before else None
+    q_lower = (query_substring or "").lower()
+
+    def matches(record: Dict[str, Any]) -> Tuple[bool, Dict[str, bool]]:
+        per: Dict[str, bool] = {}
+        if test:
+            per["test"] = bool(record.get("test"))
+        if query_substring:
+            q = record.get("query")
+            per["query"] = isinstance(q, str) and q_lower in q.lower()
+        if obs_id is not None:
+            try:
+                per["obs_id"] = int(record.get("obs_id")) == int(obs_id)
+            except (TypeError, ValueError):
+                per["obs_id"] = False
+        if before_dt is not None:
+            ts = _parse_ts(record.get("ts"))
+            per["before"] = ts is not None and ts < before_dt
+        return (any(per.values()), per)
+
+    per_filter: Dict[str, int] = {k: 0 for k in ("test", "query", "obs_id", "before")}
+    kept_lines: List[str] = []
+    dropped = events = 0
+    for raw in raw_lines:
+        if not raw.strip():
+            kept_lines.append(raw)
+            continue
+        try:
+            record = json.loads(raw)
+        except json.JSONDecodeError:
+            kept_lines.append(raw)  # malformed: preserved, never dropped
+            continue
+        if not isinstance(record, dict):
+            kept_lines.append(raw)
+            continue
+        events += 1
+        drop, per = matches(record)
+        for k, hit in per.items():
+            if hit:
+                per_filter[k] += 1
+        if drop:
+            dropped += 1
+        else:
+            kept_lines.append(raw)
+    out = {
+        "lines": len(raw_lines), "events": events, "dropped": dropped,
+        "kept": events - dropped, "per_filter": per_filter,
+        "size_before": size_before,
+        "size_after": size_before - sum(len(l) for l in raw_lines) \
+                      + sum(len(l) for l in kept_lines),
+    }
+    if not dry_run:
+        with open(path, "w", encoding="utf-8") as f:
+            f.writelines(kept_lines)
+    return out
 
 
 def write_compact_archive(log_path: Any, keep_days: int = 30,

@@ -238,22 +238,52 @@ truncated to 200 characters (enough to mine misses, small enough to stay
 compact). Both transports — native bridge and MCP server — run through one
 shared execution path, so events cannot drift between them.
 
-Inspect and maintain it with the repo tool:
+### Test vs real calls
+
+Every event carries a `test` boolean. The source of truth is the environment
+variable `NAN_TELEMETRY_MODE` (read at call time, so it is a per-process
+property, not an import-time constant):
+
+- `NAN_TELEMETRY_MODE=test` (case-insensitive) → `"test": true` — harness,
+  bench, and manual trial calls.
+- unset or any other value → `"test": false` — a real call.
+
+`tools/test_mcp.py` sets `test` mode itself, so runs through the test harness
+never pollute the real log. Old events written before this field existed are
+treated as real (the change is additive; older readers ignore the field).
+
+Inspect and maintain it with the repo tool. `report` and `queries` describe
+**real events only** by default, so the production picture is never diluted
+by harness runs:
 
 ```bash
-python3 tools/telemetry_tool.py report          # health: calls, empty-rate, latency p95
-python3 tools/telemetry_tool.py queries         # per-query: miss mining, top offenders
-python3 tools/telemetry_tool.py paths           # every telemetry file, with sizes
-python3 tools/telemetry_tool.py compact         # dated compressed archive + truncate + purge
-python3 tools/telemetry_tool.py purge --yes     # remove every telemetry file
+python3 tools/telemetry_tool.py report                    # health over real calls (adds the real/test split)
+python3 tools/telemetry_tool.py report --include-test     # fold test-tagged calls back in
+python3 tools/telemetry_tool.py queries                   # miss mining over real calls
+python3 tools/telemetry_tool.py queries --test            # miss mining over test calls only
+python3 tools/telemetry_tool.py paths                     # every telemetry file, with sizes
+python3 tools/telemetry_tool.py compact                   # dated compressed archive + truncate + purge
+python3 tools/telemetry_tool.py prune --test              # preview: drop the test-tagged events
+python3 tools/telemetry_tool.py prune --test --yes        # apply: remove test events from the live log
+python3 tools/telemetry_tool.py purge --yes               # remove every telemetry file
 ```
+
+`prune` rewrites the live log in place, dropping events matched by any of the
+given filters (OR semantics): `--test`, `--query SUBSTR` (case-insensitive
+substring on the query), `--obs-id ID`, `--before YYYY-MM-DD` (strictly
+before). Without `--yes` it only previews how many events each filter would
+drop and the resulting file size, like `purge`. Lines that are not valid
+JSON — a truncated tail, garbage — are preserved verbatim and never dropped.
+Use it to clear accumulated test calls while keeping the real ones that tell
+you whether smart-retrieval works well with Engram.
 
 `compact` archives the live log into `events.compact.<date>.jsonl` (one line
 per (tool, query) group with call counts, empty counts, degradation and
 latency), truncates the live log, and deletes archives older than
 `--keep-days` (default 30). Nothing accumulates: the live log is bounded by
-rotation, history is bounded by compaction, and `purge --yes` removes every
-trace when you want it gone.
+rotation, history is bounded by compaction, `prune` clears selected events
+(test calls, one bad day, one query), and `purge --yes` removes every trace
+when you want it gone.
 
 ### Reviewing it
 

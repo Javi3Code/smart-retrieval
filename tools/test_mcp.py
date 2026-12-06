@@ -8,15 +8,20 @@ def test_mcp():
     # Path to the server
     current_dir = os.path.dirname(os.path.abspath(__file__))
     server_script = os.path.join(current_dir, "smart_retrieval_mcp.py")
-    
-    # Start the server
+
+    # Start the server. Tests run with NAN_TELEMETRY_MODE=test so the
+    # harness's own telemetry events are tagged `test: true` and can be
+    # pruned from the live log later (telemetry_tool.py prune --test).
+    env = dict(os.environ)
+    env["NAN_TELEMETRY_MODE"] = "test"
     process = subprocess.Popen(
         [sys.executable, server_script],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        bufsize=1 # line buffered
+        bufsize=1, # line buffered
+        env=env,
     )
 
     def send_request(request):
