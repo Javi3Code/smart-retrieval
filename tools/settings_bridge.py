@@ -1,6 +1,8 @@
 import json
 import os
+import re
 import sys
+from urllib.parse import urlparse
 from typing import Any, Dict, List, Optional, Union
 
 # Mapping of setting keys to environment variable names
@@ -17,6 +19,13 @@ MAPPING = {
     "telemetryMaxBytes": "NAN_TELEMETRY_MAX_BYTES",
     "timeoutSeconds": "NAN_TIMEOUT",
     "maxRetries": "NAN_MAX_RETRIES",
+    # Each retrieval capability can be served by a different OpenAI-compatible
+    # server. These are deliberately last: a settings file that only uses the
+    # legacy keys emits exactly the lines it emitted before, in the same order.
+    "embedBaseUrl": "NAN_EMBED_BASE_URL",
+    "embedModel": "NAN_EMBED_MODEL",
+    "rerankBaseUrl": "NAN_RERANK_BASE_URL",
+    "rerankModel": "NAN_RERANK_MODEL",
 }
 
 # Schema for validation
@@ -32,6 +41,13 @@ SCHEMA = {
     "telemetryMaxBytes": {"type": "integer", "min": 1024, "nullable": True},
     "timeoutSeconds": {"type": "integer", "min": 1},
     "maxRetries": {"type": "integer", "min": 0},
+    # Endpoint keys: nullable, so an untouched install keeps both capabilities
+    # on the shared fallback and only the server the user names moves.
+    # "format": "url" means an http(s) URL without embedded credentials.
+    "embedBaseUrl": {"type": "string", "format": "url", "nullable": True},
+    "embedModel": {"type": "string", "nullable": True},
+    "rerankBaseUrl": {"type": "string", "format": "url", "nullable": True},
+    "rerankModel": {"type": "string", "nullable": True},
     "reviewMode": {"type": "boolean", "nullable": True},
     # Plugin-level switches: they decide HOW the capability is registered, so
     # they intentionally have no environment mapping.
@@ -43,9 +59,42 @@ SCHEMA = {
 # A key belongs in the environment, never in a repo-adjacent settings file.
 FORBIDDEN_KEYS = {"apiKey", "apikey", "api_key", "NAN_API_KEY", "token", "secret"}
 
+# The explicit set above cannot cover the prefixed variants that a
+# per-capability setting invites (`embedApiKey`, `NAN_EMBED_API_KEY`,
+# `rerank_token`), so a credential-shaped name is refused whatever precedes it.
+# Configuration only: no endpoint key may open a hole for its own credential.
+FORBIDDEN_KEY_PATTERN = re.compile(r"api[_-]?key|token|secret|passw", re.IGNORECASE)
+
+
+def is_forbidden_key(key: str) -> bool:
+    return key in FORBIDDEN_KEYS or FORBIDDEN_KEY_PATTERN.search(key) is not None
+
+
+def validate_url(key: str, value: str) -> None:
+    """Reject anything the provider would turn into a malformed request.
+
+    Parsed rather than pattern-matched, so `ftp://host`, a bare `host:port`,
+    `http://` and a padded value are all refused at load time with a message
+    that names the key, instead of failing on the first retrieval call.
+    """
+    if value != value.strip():
+        raise ValueError(f"Setting '{key}' must be an http(s) URL, got '{value}'")
+
+    parsed = urlparse(value)
+    # A userinfo section is a credential in the settings file, which is the one
+    # thing this schema refuses to hold.
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            f"Setting '{key}' must not carry a credential. "
+            "Put the key in the environment as NAN_API_KEY (or NAN_EMBED_API_KEY / "
+            f"NAN_RERANK_API_KEY) instead. Expected an http(s) URL without user info, got '{value}'"
+        )
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Setting '{key}' must be an http(s) URL, got '{value}'")
+
 
 def validate_setting(key: str, value: Any) -> None:
-    if key in FORBIDDEN_KEYS:
+    if is_forbidden_key(key):
         raise ValueError(
             f"Setting '{key}' is not allowed in the settings file. "
             "Put the key in the environment as NAN_API_KEY instead."
@@ -84,6 +133,10 @@ def validate_setting(key: str, value: Any) -> None:
     # Min check
     if "min" in spec and value < spec["min"]:
         raise ValueError(f"Setting '{key}' must be at least {spec['min']}, got {value}")
+
+    # Format check
+    if spec.get("format") == "url":
+        validate_url(key, value)
 
 def _apply_env(settings: dict) -> None:
     """Settings are the single source of truth; env is how the modules see them."""

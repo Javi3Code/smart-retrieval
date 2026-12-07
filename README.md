@@ -221,6 +221,16 @@ a fresh set of entries, while changing the rerank endpoint costs nothing — rer
 embed credential is what makes the provider usable at all: a configuration with only a rerank key cannot
 embed, so it runs the keyword fallback instead of failing on every call.
 
+### The same move from the plugin settings file
+
+When the capability is reached through the plugin, the split is installed in its settings file instead of
+a shell profile. `embedBaseUrl`, `embedModel`, `rerankBaseUrl` and `rerankModel` (camelCase, `null` =
+fall back to the shared endpoint and the module default) are converted by `tools/settings_bridge.py` to
+the four variables above, and only those four: the bridge is the single schema and the single conversion,
+so both routes cannot drift apart. An invalid endpoint — not `http(s)`, no host, or carrying user info
+as a credential — is refused at load time with a `Validation Error` naming the setting, and no credential
+belongs in the file at all: a credential-shaped key is rejected, keys come from the environment.
+
 ### Loading the key from the OS keychain
 
 ```bash
