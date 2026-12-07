@@ -60,23 +60,30 @@ SCHEMA = {
 FORBIDDEN_KEYS = {"apiKey", "apikey", "api_key", "NAN_API_KEY", "token", "secret"}
 
 # The explicit set cannot cover the prefixed variants a per-capability setting
-# invites (`embedApiKey`, `NAN_EMBED_API_KEY`, `db_password`), so the rule looks
-# at the *shape* of the name instead of trying to anticipate every prefix.
+# invites, so the rule looks at the *shape* of the name instead of trying to
+# anticipate every prefix.
 #
 # Refused as a credential:
-#   - an exact name, or a snake/kebab/all-lowercase *segment*: `token`,
-#     `secret`, `password`, `passwd`, `api_key`, `api-key`, `apikey`,
-#     `NAN_EMBED_API_KEY`;
-#   - a camelCase name whose **trailing** word is one of those singular words:
-#     `apiKey`, `embedApiKey`, `accessToken`, `rerankToken`, `dbPassword`.
+#   - `apikey` squashed of case and separators, anywhere in the name: api_key,
+#     api-key, apikey, embedApiKey, embedApikey, embed-apikey, apikeyPrefix,
+#     NAN_EMBED_API_KEY;
+#   - `token`, `secret`, `password`, `passwd` as a whole snake/kebab segment
+#     (`embed_token`, `db_password`, `token`);
+#   - a camelCase name whose **trailing** word is one of those singular words
+#     (`embedApiKey`, `accessToken`, `dbPassword`).
 #
-# Deliberately NOT a credential, because it is a limit and not a secret, and a
-# false credential message would hide the true reason (the key does not exist)
-# while permanently blocking a legitimate future setting: `maxTokens`,
-# `tokenBudget`, `tokensPerMinute`, `max_tokens`.
+# Deliberately NOT a credential: a name that only *carries* the word as a
+# prefix or an inflection -- `maxTokens`, `tokenBudget`, `tokensPerMinute`,
+# `max_tokens`, `keychainPath`, `monkey`, `tokenize`. Those fall through to the
+# ordinary unknown-setting error, which is the true reason.
+#
+# ONE documented residual: the singular compound `maxToken` ends in `Token`
+# exactly like `accessToken` does, and no shape separates a limit from a secret.
+# A list of quantity prefixes (max, min, num) would be an allow-list that never
+# ends (totalToken, chunkToken, ctxToken) and would still be guessing, so it is
+# refused as a credential on purpose. Both READMEs say so, and
+# test_singular_limit_name_is_a_documented_limitation pins it.
 CREDENTIAL_WORDS = frozenset({"token", "secret", "password", "passwd"})
-# `apikey` with any separator or case removed, plus the bare words above.
-CREDENTIAL_WHOLE_NAMES = CREDENTIAL_WORDS | {"apikey"}
 CREDENTIAL_TRAILING_WORDS = (
     "Key",
     "Token",
@@ -90,19 +97,18 @@ def is_forbidden_key(key: str) -> bool:
     if key in FORBIDDEN_KEYS:
         return True
 
+    # Squash case and separators first, so neither can hide a credential: one
+    # check covers api_key, api-key, apikey, embedApiKey, embedApikey,
+    # embed-apikey, apikeyPrefix and NAN_EMBED_API_KEY.
+    if "apikey" in re.sub(r"[^a-z0-9]", "", key.lower()):
+        return True
+
     if re.search(r"[_\-]", key) or key.islower():
         # snake_case, kebab-case or a single lowercase word: the credential word
-        # must be a whole segment, never a substring, so `max_tokens` stays an
-        # ordinary unknown key.
+        # must be a whole segment, never a substring, so `max_tokens`, `monkey`
+        # and `tokenize` stay ordinary unknown keys.
         segments = [s for s in re.split(r"[^a-z0-9]+", key.lower()) if s]
-        if any(segment in CREDENTIAL_WORDS for segment in segments):
-            return True
-        if any(
-            segments[i] == "api" and segments[i + 1] == "key"
-            for i in range(len(segments) - 1)
-        ):
-            return True
-        return re.sub(r"[^a-z0-9]", "", key.lower()) in CREDENTIAL_WHOLE_NAMES
+        return any(segment in CREDENTIAL_WORDS for segment in segments)
 
     # camelCase / PascalCase: only the trailing word names the credential.
     return key.endswith(CREDENTIAL_TRAILING_WORDS)

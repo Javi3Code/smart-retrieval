@@ -51,12 +51,14 @@ them, which is why an untouched install keeps today's routing.
 Three rules the schema enforces, because a mistake here would cost a silent fallback instead of an error:
 
 - **No credential lives in the settings file.** There is no `embedApiKey` or `rerankApiKey`, and a
-  credential-shaped *name* is refused: an `api_key` / `apikey` spelling, an exact or snake/kebab segment
-  `token`, `secret`, `password`, `passwd`, or a camelCase name whose trailing word is one of those
-  (`embedApiKey`, `accessToken`, `dbPassword`). A limit that merely carries the word is **not** treated as
-  a credential — `maxTokens` and `tokenBudget` fail as the unknown keys they are, which is the true
-  reason. Keys come from the environment: the shared key, or a per-capability key for the half that needs
-  a different one.
+  credential-shaped *name* is refused: `apikey` squashed of case and separators anywhere in the name
+  (`embedApiKey`, `embedApikey`, `embed_apikey`, `apikeyPrefix`), `token` / `secret` / `password` / `passwd`
+  as a whole snake or kebab segment, or a camelCase name whose trailing word is one of those
+  (`accessToken`, `dbPassword`). A limit that only *carries* the word is **not** treated as a credential —
+  `maxTokens` and `tokenBudget` fail as the unknown keys they are, which is the true reason. The one
+  documented residual is the singular compound: `maxToken` ends in `Token` like `accessToken` does, so it is
+  refused as a credential on purpose. Keys come from the environment: the shared key, or a per-capability
+  key for the half that needs a different one.
 - **A URL must be `http` or `https` with a host**, and must not carry user info —
   `http://user:key@127.0.0.1:8000/v1` is a credential, so it is refused. Anything else (`ftp://`, a bare
   `host:port`, an empty string) stops the extension from loading with a message naming the setting,

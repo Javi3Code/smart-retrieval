@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BRIDGE = os.path.join(REPO_ROOT, "tools", "settings_bridge.py")
 
 
 def run_bridge(settings_content: str) -> subprocess.CompletedProcess:
@@ -15,9 +16,10 @@ def run_bridge(settings_content: str) -> subprocess.CompletedProcess:
     
     try:
         result = subprocess.run(
-            ['python3', 'tools/settings_bridge.py', temp_path],
+            ['python3', BRIDGE, temp_path],
             capture_output=True,
-            text=True
+            text=True,
+            cwd=REPO_ROOT,
         )
         return result
     finally:
@@ -282,6 +284,14 @@ class TestCredentialKeyShapes(unittest.TestCase):
         "rerankToken",
         "embedSecret",
         "dbPassword",
+        # `apikey` squashed of case and separators, anywhere in the name: a
+        # prefix or a suffix around the word cannot hide it from the detector.
+        "embed-apikey",
+        "embed_apikey",
+        "embedApikey",
+        "rerank-apikey",
+        "X-apikey",
+        "apikeyPrefix",
     )
 
     # A limit, not a secret: the credential word is a prefix or an inflection.
@@ -292,6 +302,9 @@ class TestCredentialKeyShapes(unittest.TestCase):
         "max_tokens",
         "tokensPerChunk",
         "tokenBudgetMs",
+        "keychainPath",
+        "monkey",
+        "tokenize",
     )
 
     def test_credential_shaped_names_are_refused_as_credentials(self):
@@ -316,6 +329,23 @@ class TestCredentialKeyShapes(unittest.TestCase):
                 self.assertIn(key, result.stderr)
                 self.assertNotIn("not allowed in the settings file", result.stderr)
                 self.assertEqual(result.stdout, "")
+
+    def test_singular_limit_name_is_a_documented_limitation(self):
+        """Deliberate, not accidental: the rule reads shape, not meaning.
+
+        `maxToken` ends in `Token` exactly like `accessToken` does, and no shape
+        separates a limit from a secret. A list of quantity prefixes (max, min,
+        num) would be an allow-list that never ends -- totalToken, chunkToken,
+        ctxToken -- and would still be guessing. So the singular compound is
+        refused as a credential and both READMEs state the residual; the
+        prefixed and inflected forms in NON_CREDENTIAL stay unknown keys.
+        """
+        result = run_bridge(json.dumps({"maxToken": 512}))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Validation Error", result.stderr)
+        self.assertIn("not allowed in the settings file", result.stderr)
+        self.assertNotIn("Unknown setting", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_every_key_in_the_schema_passes_credential_detection(self):
         # The narrowing must not reject a supported key: the schema is the set of
