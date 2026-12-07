@@ -81,6 +81,61 @@ Embeddings are content-addressed (SHA-256 of the provider fingerprint + text) an
 ## Verification
 Once registered, check it inside a Pi session using the `/mcp` command.
 
+## Agentic end-to-end check
+`tools/e2e_agentic.py` proves the retrieval stack works when an agent drives it, not only when a tool is called
+by hand. A tool-calling model is offered `smart_search` and `find_related` as function definitions, read from
+this server's own `tools/list` so the schemas cannot drift; whatever it chooses is executed over this same
+stdio server, spawned with the harness environment. The result is fed back and the loop continues until the
+model answers or the step bound is reached, so a pass means three things at once: the model chose a tool, the
+call succeeded, and the answer came after the model saw the result. Stdlib only, no optional dependency:
+
+```bash
+export AGENT_BASE_URL="http://127.0.0.1:8080/v1"   # any OpenAI-compatible chat endpoint
+export AGENT_MODEL="<tool-calling model id>"
+python3 tools/e2e_agentic.py
+```
+
+Everything is configuration, and nothing in the harness names an endpoint, a model or a host:
+
+| Variable | Meaning |
+|---|---|
+| `AGENT_BASE_URL` | base URL of an OpenAI-compatible chat endpoint (required) |
+| `AGENT_MODEL` | model id that supports tool calling (required) |
+| `AGENT_API_KEY` | bearer token for that endpoint (optional; a local server may not need one) |
+| `AGENT_MAX_STEPS` | tool-calling rounds allowed (default 8) |
+| `AGENT_TIMEOUT` | per-request timeout in seconds (default 120) |
+| `AGENT_PROMPT` | the user turn handed to the model (an agnostic default exists) |
+| `AGENT_MCP_SERVER` | stdio MCP server script (default: this server, next to the harness) |
+
+The retrieval side needs no new variable: the server is spawned with the harness environment and resolves its
+own embed and rerank endpoint, credential and model exactly as it does under any client, so the configuration
+you already use is what the agent's tool calls exercise.
+
+Exit contract — the only thing a caller should branch on:
+
+| Code | Meaning |
+|---|---|
+| 0 | a tool was called, every call succeeded, and the answer followed |
+| 2 | missing or unusable configuration: skipped, nothing was attempted |
+| 3 | the model answered without choosing a tool |
+| 4 | a tool call failed (transport, JSON-RPC error or tool-level error) |
+| 5 | the model kept calling tools past `AGENT_MAX_STEPS` |
+| 6 | the chat endpoint failed, or the model produced no final answer |
+
+Add `--json` for the same outcome as one JSON document — status, exit code, per-step and per-call records, the
+retrieval providers the result rows named, and notes — instead of the human transcript. The harness also reports
+which retrieval path answered: rows that all name `keyword` mean the semantic layer never ran, usually a missing
+embed credential or an unreachable embed endpoint, and rows carrying a `degraded_reason` are reported the same
+way. A pass with that note is a pass of the loop, not of the composition.
+
+`tools/test_e2e_agentic.py` covers the harness offline: a local fake chat server scripts the model's turns, and
+the retrieval side runs with the keyword provider and the disk cache disabled, so no test reaches a network or
+needs a key.
+
+```bash
+python3 -m pytest tools/test_e2e_agentic.py -q
+```
+
 ## Fallback Story
 - If no embed credential is available (`NAN_EMBED_API_KEY` or `NAN_API_KEY`), it falls back to `KeywordProvider` automatically.
 - An unreachable embed endpoint still returns keyword-ranked rows with a `degraded_reason`, and the server keeps serving.
