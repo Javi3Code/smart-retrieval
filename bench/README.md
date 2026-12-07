@@ -35,10 +35,93 @@ Run specific arms:
 python3 bench/run_benchmark.py --arms engram,engram+vectors,engram+pipeline,semantic,keyword
 ```
 
+See what a run will cost before it costs anything:
+```bash
+python3 bench/run_benchmark.py --dry-run
+```
+
 Run offline (keyword only):
 ```bash
 python3 bench/run_benchmark.py --offline
 ```
+
+## Request budget: the bench must not throttle its own owner
+
+A full run fires several hundred HTTP calls at one shared endpoint. The remote side enforces a
+rate limit per API key that is **shared with everything else the account is doing** and answers
+`429 Too Many Requests` when it is exceeded. So repeated A/B runs used to throttle the owner's own
+work, and the runs kept going, producing degraded rows that look like measurements.
+
+The bench therefore paces remote calls with a token bucket, on by default:
+
+| Knob | Value | Meaning |
+| :--- | :--- | :--- |
+| `--rpm` | flag | remote HTTP requests per minute |
+| `NAN_BENCH_RPM` | environment | same, when the flag is absent; the flag wins |
+| — | **20** | the default, used when neither is given |
+| `--max-minutes` | flag | budget window for the run's expected duration |
+| `NAN_BENCH_MAX_MINUTES` | environment | same, when the flag is absent; the flag wins |
+| — | **45** | the default window |
+| `--allow-long-run` | flag | required to start when the estimate exceeds the window |
+| `--dry-run` | flag | print the plan and exit without sending anything |
+
+The documented cap is 60 requests/minute. The default is **20** — a third of it — because this
+machine shares the account with a human: a run that takes the whole budget is a benchmark that stops
+the owner from working. At 20 rpm a 75-query, four-arm run (~300 remote calls) takes about 15 minutes
+of wall clock instead of a few minutes of being throttled. `--rpm 0` disables pacing and is the only
+explicit way to do it; an empty or mistyped variable never silently turns the budget off.
+
+**Loopback endpoints are never paced.** Detection is by URL host only — `localhost`, `*.localhost`
+and any loopback address (`127.0.0.0/8`, `::1`) — never by a product name and never by DNS. A local
+server has no shared budget, and delaying it would distort the latency this harness measures. That is
+what keeps the local-embeddings arm honest while its rerank calls are still paced.
+
+**A throttle is reported, never hidden.** The bench does not retry a `429`: the retry spends more of
+the budget the remote just refused, and it hides the throttle from the count. Instead every `429` is
+counted per arm and per capability (`embed` / `rerank`) and surfaced in three places:
+
+- the printed summary, as a `throttle: 3 x 429 (semantic rerank=2; semantic-b embed=1)` line;
+- the JSON artifacts, under `throttling` (`rpm`, `total` and the per-arm counts);
+- the A/B table, as a `429 responses` row, always printed so a column of zeros is a statement too.
+
+A throttled run writes `results/scratch.*` and never overwrites the committed `latest.*` or `ab.*`
+evidence. `bench/aggregate_runs.py` in turn refuses to fold a throttled run into a distribution,
+because its rows are degraded, not measured: `--force` folds it in anyway and the warning stays in
+the output.
+
+### Know the cost before it is spent
+
+Rerank stays remote, and the reranker is **one call per query**, so the rerank count is the number
+that decides whether a run fits the shared budget. The bench measures its own cost from its arms — no
+hand arithmetic:
+
+- every run prints one estimate line at start-up, before the first call:
+  `estimate: 601 requests (376 embed + 225 rerank), 601 paced -> ~30.1 min at 20 rpm`;
+- the artifacts carry the observed cost per arm and per capability, in the JSON (`requests.arms`) and
+  as `embed requests` / `rerank requests` rows in the embedding-endpoint A/B table;
+- the `.md` report states the observed cost next to the plan.
+
+The per-arm counts are an upper bound: a semantic arm embeds the whole pool once plus one query per
+call, while the LEGO arms rebuild their candidate pool per query, so their doc embedding is charged
+per query. A cache hit makes the observed count lower than the plan, never higher.
+
+**Plan before spending:**
+
+```bash
+python3 bench/run_benchmark.py --dry-run
+```
+
+`--dry-run` prints the resolved arms, each arm's endpoint **host only** (never a path, never a
+credential), the per-arm request counts, the estimate and the budget window, then exits `0` having
+sent no request and written no artifact. That is what someone uses to decide *when* to run.
+
+If the estimate exceeds the window (`--max-minutes` / `NAN_BENCH_MAX_MINUTES`, default **45** — the
+full six-arm ablation is ~30 minutes, so the published recipe runs unflagged while a mistake such as
+a very low rate or a bigger corpus is caught), the run refuses to start and asks for
+`--allow-long-run`. Nothing is spent before that decision.
+
+The policy — why a benchmark must not be a denial of service, and what makes a run publishable — is
+written up in [docs/benchmark.md](../docs/benchmark.md).
 
 ## Two embedding endpoints in one run
 

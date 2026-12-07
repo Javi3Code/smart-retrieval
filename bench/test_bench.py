@@ -1,7 +1,11 @@
 import contextlib
+import io
+import json
+import math
 import os
 import sys
-import math
+import tempfile
+from pathlib import Path
 
 # Add current directory to sys.path to allow importing from bench.run_benchmark
 sys.path.append('bench')
@@ -29,6 +33,8 @@ _ENDPOINT_ENV_VARS = (
     "NAN_EMBED_BASE_URL_B",
     "NAN_EMBED_API_KEY_B",
     "NAN_EMBED_MODEL_B",
+    "NAN_BENCH_RPM",
+    "NAN_BENCH_MAX_MINUTES",
 )
 
 
@@ -563,6 +569,652 @@ def test_aggregate_reports_median_and_spread_across_runs():
     print("  [PASS] repeated runs aggregate to median and min-max spread")
 
 
+def _recording_bucket():
+    """A bucket that records how often it was asked to spend a token."""
+
+    class RecordingBucket:
+        def __init__(self):
+            self.takes = 0
+
+        def take(self):
+            self.takes += 1
+            return 0.0
+
+    return RecordingBucket()
+
+
+def test_rpm_is_parsed_from_flag_then_environment():
+    """A budget on by default, below the cap, and movable without editing code."""
+    from rate_limit import DEFAULT_RPM, RPM_ENV_VAR, resolve_rpm
+    from run_benchmark import BENCH_DIR, build_parser
+
+    assert 0 < DEFAULT_RPM < 60, (
+        f"the default must stay below the documented 60 rpm cap and above off: {DEFAULT_RPM}"
+    )
+
+    with scoped_env():
+        assert resolve_rpm(build_parser().parse_args([])) == DEFAULT_RPM
+    with scoped_env(**{RPM_ENV_VAR: "7"}):
+        assert resolve_rpm(build_parser().parse_args([])) == 7, "environment fallback lost"
+        assert resolve_rpm(build_parser().parse_args(["--rpm", "5"])) == 5, (
+            "a flag must win over the environment"
+        )
+    with scoped_env(**{RPM_ENV_VAR: "not-a-number"}):
+        try:
+            resolve_rpm(build_parser().parse_args([]))
+        except SystemExit as exc:
+            assert RPM_ENV_VAR in str(exc) and "integer" in str(exc), f"unhelpful: {exc}"
+        else:
+            raise AssertionError("a non-numeric rate must be refused, not guessed")
+    with scoped_env():
+        for argv in (["--rpm", "-1"], ["--rpm", "0.5"]):
+            try:
+                resolve_rpm(build_parser().parse_args(argv))
+            except SystemExit:
+                continue
+            raise AssertionError(f"{argv} must be refused, not silently reinterpreted")
+
+    # The documented default has to be where the human looks for it.
+    readme = (BENCH_DIR / "README.md").read_text(encoding="utf-8")
+    assert RPM_ENV_VAR in readme, f"{RPM_ENV_VAR} is undocumented in bench/README.md"
+    assert str(DEFAULT_RPM) in readme, f"the default ({DEFAULT_RPM}) is undocumented"
+    print("  [PASS] --rpm parses flag, then environment, then the documented default")
+
+
+def test_one_budget_governs_every_remote_arm():
+    """One shared rate for the run, one counter per arm."""
+    from rate_limit import RequestBudget
+    from run_benchmark import build_arm_configs, build_parser
+
+    with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://embed-a.invalid/v1"):
+        arms, _ = build_arm_configs(build_parser().parse_args(["--rpm", "12"]), _engine())
+
+    semantic = arms["semantic"]["retriever"].provider
+    lego = arms["engram+pipeline"]["retriever"].provider
+    for provider in (semantic, lego):
+        assert isinstance(provider.budget, RequestBudget), f"unpaced provider: {provider!r}"
+        assert provider.budget.rpm == 12, f"the flag did not reach the budget: {provider.budget.rpm}"
+    assert semantic.budget.bucket is lego.budget.bucket, (
+        "every arm must spend from the one account budget, not a private one"
+    )
+    assert semantic.budget is not lego.budget, (
+        "counters must stay per arm, otherwise a 429 is attributed to the wrong column"
+    )
+
+    # The LEGO arms used to fall back to an auto-selected, unpaced provider.
+    with scoped_env(NAN_API_KEY="sk-test"):
+        offline_arms, _ = build_arm_configs(build_parser().parse_args(["--offline"]), _engine())
+    assert offline_arms["engram+pipeline"]["retriever"].provider.budget.rpm == 20, (
+        "a LEGO arm without an explicit provider escapes the budget"
+    )
+    print("  [PASS] one budget governs every remote arm")
+
+
+def test_token_bucket_allows_a_burst_then_paces():
+    """A virtual clock: no test in this file ever sleeps."""
+    from rate_limit import TokenBucket
+
+    class Clock:
+        def __init__(self):
+            self.now = 0.0
+            self.sleeps = []
+
+        def time(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.sleeps.append(seconds)
+            self.now += seconds
+
+    clock = Clock()
+    bucket = TokenBucket(60, burst=3, clock=clock.time, sleep=clock.sleep)
+
+    assert [bucket.take() for _ in range(3)] == [0.0, 0.0, 0.0], "the burst must be free"
+    assert clock.sleeps == [], f"a burst must not sleep: {clock.sleeps}"
+    assert bucket.take() == 1.0, "60 rpm is one request per second once the burst is spent"
+    assert clock.sleeps == [1.0], f"unexpected shortening: {clock.sleeps}"
+    assert bucket.take() == 1.0, "the next call waits for its own token, not zero"
+
+    slow = TokenBucket(20, clock=clock.time, sleep=clock.sleep)
+    assert slow.take() == 0.0
+    assert slow.take() == 3.0, "20 rpm is one request every three seconds"
+    print("  [PASS] the bucket allows a burst, then paces")
+
+
+def test_loopback_endpoints_are_never_paced():
+    """A local server has no shared budget; delaying it distorts latency."""
+    from rate_limit import RequestBudget, is_loopback_endpoint
+    from run_benchmark import PacedNaNProvider
+
+    for url in (
+        "http://127.0.0.1:8082/v1",
+        "http://127.0.1.1/v1",
+        "http://localhost:8000/v1",
+        "http://[::1]:9999/v1",
+    ):
+        assert is_loopback_endpoint(url) is True, f"{url} is loopback and must not be paced"
+    for url in (
+        "https://api.nan.builders/v1",
+        "http://127.0.0.1.nan.builders/v1",
+        "https://localhost.example.com/v1",
+        "http://192.168.1.9:8000/v1",
+        "not-a-url",
+    ):
+        assert is_loopback_endpoint(url) is False, f"{url} is not loopback: host only, no name matching"
+
+    bucket = _recording_bucket()
+    budget = RequestBudget(rpm=1, bucket=bucket)
+    provider = PacedNaNProvider(budget=budget)
+    provider._send = lambda *a, **k: {"ok": True}
+
+    provider._request(
+        "POST", "/embeddings", {}, base_url="http://127.0.0.1:8082/v1", api_key="k", capability="embed"
+    )
+    assert bucket.takes == 0, "the local endpoint was delayed by a budget it does not share"
+
+    provider._request(
+        "POST", "/rerank", {}, base_url="https://api.nan.builders/v1", api_key="k", capability="rerank"
+    )
+    assert bucket.takes == 1, "the remote call must spend from the shared budget"
+    print("  [PASS] loopback endpoints bypass pacing")
+
+
+def test_a_429_is_recorded_never_swallowed():
+    """A throttled run is not a measurement, so it must not look like one."""
+    import urllib.error
+
+    from rate_limit import RequestBudget
+    from run_benchmark import PacedNaNProvider
+
+    budget = RequestBudget(rpm=0)  # off: this test observes counting, not pacing
+    provider = PacedNaNProvider(budget=budget)
+
+    def throttled(method, path, body, *, base_url, api_key, capability):
+        raise urllib.error.HTTPError(base_url + path, 429, "Too Many Requests", {}, None)
+
+    provider._send = throttled
+    for capability in ("embed", "rerank", "rerank"):
+        try:
+            provider._request(
+                "POST",
+                "/x",
+                {},
+                base_url="https://api.nan.builders/v1",
+                api_key="k",
+                capability=capability,
+            )
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 429
+        else:
+            raise AssertionError("a 429 must not be swallowed")
+
+    assert budget.throttles == {"embed": 1, "rerank": 2}, f"unexpected counts: {budget.throttles}"
+    assert budget.total == 3, budget.total
+    assert provider.max_retries == 0, (
+        "the bench must not retry a throttle: the retry hides the 429 and spends the shared budget"
+    )
+
+    def failed(method, path, body, *, base_url, api_key, capability):
+        raise urllib.error.HTTPError(base_url + path, 500, "Server Error", {}, None)
+
+    provider._send = failed
+    try:
+        provider._request(
+            "POST", "/x", {}, base_url="https://api.nan.builders/v1", api_key="k", capability="rerank"
+        )
+    except urllib.error.HTTPError:
+        pass
+    assert budget.total == 3, "a 500 is a failure, not a throttle"
+    print("  [PASS] a 429 is counted per capability and re-raised")
+
+
+def test_throttling_reaches_the_summary_the_json_and_the_ab_table():
+    """Recorded once, reported everywhere: printed, JSON and the A/B table."""
+    from run_benchmark import (
+        METRICS,
+        attach_ab_comparison,
+        build_arm_configs,
+        build_parser,
+        render_ab_comparison,
+        render_markdown,
+        summarize,
+        throttle_notice,
+        throttling_report,
+    )
+
+    arm_names = ["semantic", "semantic-b"]
+    metric_names = list(METRICS)
+    rows = _ab_rows()
+
+    with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://embed-a.invalid/v1"):
+        args = build_parser().parse_args(
+            [
+                "--rpm",
+                "6",
+                "--embed-base-url-b",
+                "http://127.0.0.1:9999/v1",
+                "--embed-model-b",
+                "model-b",
+            ]
+        )
+        arms, _ = build_arm_configs(args, _engine())
+
+    arms["semantic"]["retriever"].provider.budget.note_throttle("rerank")
+    arms["semantic"]["retriever"].provider.budget.note_throttle("rerank")
+    arms["semantic-b"]["retriever"].provider.budget.note_throttle("embed")
+
+    report = summarize(rows, arm_names, metric_names, ("lexical",))
+    report["throttling"] = throttling_report(arms, 6)
+    assert attach_ab_comparison(report, rows, arms, metric_names) is True
+    # What main() adds before rendering; render_markdown describes a full report.
+    report["metadata"] = {
+        "corpus_size": 70,
+        "query_count": 3,
+        "top_k": 10,
+        "offline": False,
+        "fusion": None,
+        "rerank_depth": 20,
+        "rpm": 6,
+        "classes": {"lexical": 3, "paraphrase": 0, "conceptual": 0},
+        "generated_at": "2026-01-01T00:00:00+0000",
+        "command": "run_benchmark.py --rpm 6",
+    }
+
+    assert report["throttling"] == {
+        "rpm": 6,
+        "total": 3,
+        "arms": {
+            "semantic": {"rerank": 2},
+            "semantic-b": {"embed": 1},
+            "engram+vectors": {},
+            "engram+pipeline": {},
+        },
+    }, f"per-arm counts lost or shared: {report['throttling']}"
+
+    serialized = json.dumps(report, indent=2)
+    assert '"throttling"' in serialized and '"total": 3' in serialized, (
+        "a throttled run must carry its count into the JSON artifacts"
+    )
+
+    table = "\n".join(render_ab_comparison(report["ab_comparison"]))
+    assert "429" in table, table
+    assert report["ab_comparison"]["arms"]["semantic"]["throttled"] == 2
+    assert report["ab_comparison"]["arms"]["semantic-b"]["throttled"] == 1
+
+    markdown = render_markdown(report)
+    assert "429" in markdown and "not a measurement" in markdown, markdown
+
+    notice = throttle_notice(report)
+    assert "3" in notice and "semantic" in notice and "semantic-b" in notice, notice
+    assert throttle_notice({"throttling": {"rpm": 20, "total": 0, "arms": {}}}) == "", (
+        "an unthrottled run must not print a throttle line"
+    )
+
+    # A throttled run may not overwrite the published ablation or the committed
+    # A/B evidence: it goes to the git-ignored scratch artifacts instead.
+    from run_benchmark import results_slug_for
+
+    assert results_slug_for(report, publish=True) == "scratch", (
+        "a throttled run claimed the published slots"
+    )
+    assert results_slug_for(report, publish=False) == "scratch"
+    clean = {"throttling": {"rpm": 6, "total": 0, "arms": {}}, "ab_comparison": {}}
+    assert results_slug_for(clean, publish=False) == "ab", "an unthrottled A/B still writes ab.*"
+    assert results_slug_for(clean, publish=True) == "latest"
+    print("  [PASS] throttling reaches the summary, the JSON and the A/B table")
+
+
+def test_aggregate_refuses_a_throttled_run_unless_forced():
+    """Folding degraded rows into a distribution is how a non-measurement ships."""
+    import tempfile
+    from pathlib import Path
+
+    from aggregate_runs import aggregate, main as aggregate_main, render_markdown as render_agg
+
+    def report(recall, throttled=0):
+        return {
+            "throttling": {
+                "rpm": 20,
+                "total": throttled,
+                "arms": {"semantic": {"rerank": throttled}} if throttled else {},
+            },
+            "ab_comparison": {
+                "arms": {
+                    "semantic": {
+                        "recall@1": recall,
+                        "embed_base_url": "https://a.invalid/v1",
+                        "embed_model": "m",
+                        "cache_identity": "nan:m:https://a.invalid/v1",
+                    }
+                }
+            },
+        }
+
+    assert aggregate([report(0.6), report(0.7)])["runs"] == 2
+
+    dirty = [report(0.6), report(0.4, throttled=3)]
+    try:
+        aggregate(dirty)
+    except ValueError as exc:
+        assert "429" in str(exc) and "run 2" in str(exc), f"unhelpful refusal: {exc}"
+    else:
+        raise AssertionError("a run that saw 429 was folded into a distribution")
+
+    forced = aggregate(dirty, force=True)
+    assert forced["arms"]["semantic"]["recall@1"]["values"] == [0.6, 0.4]
+    assert forced["throttled"] == [(2, 3)], f"the forced aggregate must still say why: {forced}"
+    warning = "\n".join(render_agg(forced))
+    assert "429" in warning, warning
+
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = []
+        for index, item in enumerate(dirty):
+            path = Path(tmp) / f"run-{index + 1}.json"
+            path.write_text(json.dumps(item), encoding="utf-8")
+            paths.append(str(path))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            assert aggregate_main(paths) == 2, "the CLI must refuse a throttled run"
+            assert "429" in out.getvalue()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            assert aggregate_main([*paths, "--force"]) == 0, "--force must be the explicit opt-in"
+            assert "429" in out.getvalue(), "forcing must still warn"
+    print("  [PASS] a throttled run is refused unless forced")
+
+
+def test_requests_are_counted_per_arm_and_capability():
+    """The reranker is one call per query: that count is what decides a run fits."""
+    from rate_limit import RequestBudget
+    from run_benchmark import (
+        METRICS,
+        PacedNaNProvider,
+        attach_ab_comparison,
+        build_arm_configs,
+        build_parser,
+        render_ab_comparison,
+        requests_report,
+        summarize,
+    )
+
+    budget = RequestBudget(rpm=0)
+    provider = PacedNaNProvider(budget=budget)
+    provider._send = lambda *a, **k: {"ok": True}
+    for capability, base_url in (
+        ("embed", "http://127.0.0.1:8082/v1"),  # local: counted, but unpaced
+        ("embed", "https://api.nan.builders/v1"),
+        ("rerank", "https://api.nan.builders/v1"),
+    ):
+        provider._request("POST", "/x", {}, base_url=base_url, api_key="k", capability=capability)
+
+    assert budget.requests == {"embed": 2, "rerank": 1}, budget.requests
+    assert budget.paced_requests == {"embed": 1, "rerank": 1}, budget.paced_requests
+    assert (budget.request_total, budget.paced_total) == (3, 2)
+
+    # No credential means no request, so it must not be counted as one. This uses
+    # the real transport, which raises the credential error before any I/O.
+    bare = PacedNaNProvider(budget=budget)
+    try:
+        bare._request(
+            "POST",
+            "/embeddings",
+            {},
+            base_url="https://api.nan.builders/v1",
+            api_key=None,
+            capability="embed",
+        )
+    except ValueError as exc:
+        assert "credential" in str(exc), exc
+    else:
+        raise AssertionError("a missing credential must still raise")
+    assert budget.requests == {"embed": 2, "rerank": 1}, (
+        f"a call that was never made was counted: {budget.requests}"
+    )
+
+    arm_names = ["semantic", "semantic-b"]
+    metric_names = list(METRICS)
+    rows = _ab_rows()
+    with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://embed-a.invalid/v1"):
+        arms, _ = build_arm_configs(
+            build_parser().parse_args(
+                ["--embed-base-url-b", "http://127.0.0.1:9999/v1", "--embed-model-b", "model-b"]
+            ),
+            _engine(),
+        )
+    semantic = arms["semantic"]["retriever"].provider.budget
+    semantic.note_request("embed", paced=True)
+    semantic.note_request("rerank", paced=True)
+
+    report = summarize(rows, arm_names, metric_names, ("lexical",))
+    report["requests"] = requests_report(arms, 20)
+    assert attach_ab_comparison(report, rows, arms, metric_names) is True
+
+    assert report["ab_comparison"]["arms"]["semantic"]["requests"] == {"embed": 1, "rerank": 1}
+    assert report["ab_comparison"]["arms"]["semantic-b"]["requests"] == {}, (
+        "an arm that sent nothing must report nothing, not inherit its sibling's cost"
+    )
+    assert report["requests"]["embed_requests"] == 1
+    assert report["requests"]["rerank_requests"] == 1
+    assert report["requests"]["arms"]["semantic"]["paced_requests"] == {"embed": 1, "rerank": 1}
+
+    table = "\n".join(render_ab_comparison(report["ab_comparison"]))
+    assert "embed requests" in table and "rerank requests" in table, table
+    assert '"requests": {' in json.dumps(report), "per-arm cost must reach the JSON artifacts"
+    print("  [PASS] requests are counted per arm and per capability")
+
+
+def test_run_cost_is_estimated_before_it_is_spent():
+    """A plan first: how many calls, and how long pacing makes the run."""
+    from run_benchmark import (
+        build_arm_configs,
+        build_parser,
+        estimate_line,
+        estimate_run,
+        select_arms,
+    )
+
+    with scoped_env(
+        NAN_API_KEY="sk-test",
+        NAN_BASE_URL="https://embed-a.invalid/v1",
+        NAN_EMBED_API_KEY_B="local-key",
+    ):
+        args = build_parser().parse_args(
+            [
+                "--rpm",
+                "20",
+                "--arms",
+                "semantic,semantic-b",
+                "--embed-base-url-b",
+                "http://127.0.0.1:9999/v1",
+                "--embed-model-b",
+                "model-b",
+            ]
+        )
+        arms, _ = build_arm_configs(args, _engine())
+    arms = select_arms(arms, args)
+
+    est = estimate_run(arms, query_count=75, corpus_size=70, rpm=20)
+    # One doc-embedding chunk (70 docs fit one request of 100) + one embed per
+    # query, and the reranker is one call per query.
+    assert est["arms"]["semantic"] == {
+        "embed": 76,
+        "rerank": 75,
+        "paced_embed": 76,
+        "paced_rerank": 75,
+    }, est["arms"]["semantic"]
+    # The local embeddings arm is counted but costs no shared budget.
+    assert est["arms"]["semantic-b"] == {
+        "embed": 76,
+        "rerank": 75,
+        "paced_embed": 0,
+        "paced_rerank": 75,
+    }, est["arms"]["semantic-b"]
+    assert est["embed_requests"] == 152 and est["rerank_requests"] == 150
+    assert est["requests"] == 302 and est["paced_requests"] == 226
+    assert est["estimated_minutes"] == 226 / 20, (
+        "226 paced calls at 20/minute is ~11.3 minutes"
+    )
+
+    line = estimate_line(est)
+    for expected in ("302", "152", "150", "11.3", "20 rpm"):
+        assert expected in line, f"missing {expected!r} in {line!r}"
+    print("  [PASS] run cost is estimated before it is spent")
+
+
+def test_the_estimate_gates_a_run_that_exceeds_the_window():
+    """Over the window is not an error to swallow: it needs an explicit yes."""
+    import run_benchmark as rb
+    from run_benchmark import exceeds_budget_window
+
+    assert exceeds_budget_window({"estimated_minutes": 11.3}, 30) is False
+    assert exceeds_budget_window({"estimated_minutes": 31.0}, 30) is True
+    assert exceeds_budget_window({"estimated_minutes": 0.0}, 30) is False
+
+    calls = []
+    saved = (sys.argv, rb.run_arm)
+
+    def explode(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("a refused run sent a request")
+
+    rb.run_arm = explode
+    try:
+        sys.argv = ["run_benchmark.py", "--rpm", "20", "--max-minutes", "1"]
+        with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://embed-a.invalid/v1"):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                assert rb.main() == 2, "an over-budget run must not start"
+    finally:
+        rb.run_arm = saved[1]
+        sys.argv = saved[0]
+
+    text = out.getvalue()
+    assert calls == [], "the gate let a request through"
+    assert "estimate:" in text, text
+    assert "--allow-long-run" in text, f"the refusal must name the way forward: {text}"
+
+    # The knobs it takes to act on that refusal have to be documented.
+    from rate_limit import DEFAULT_MAX_RUN_MINUTES, MAX_MINUTES_ENV_VAR
+
+    readme = (rb.BENCH_DIR / "README.md").read_text(encoding="utf-8")
+    for expected in ("--dry-run", "--allow-long-run", MAX_MINUTES_ENV_VAR, f"{DEFAULT_MAX_RUN_MINUTES:g}"):
+        assert expected in readme, f"{expected!r} is undocumented in bench/README.md"
+    print("  [PASS] the estimate gates an over-budget run before the first call")
+
+
+def test_dry_run_prints_the_plan_and_spends_nothing():
+    """What someone uses to decide *when* to run: plan, hosts, no secrets, no calls."""
+    import run_benchmark as rb
+
+    calls = []
+    saved = (sys.argv, rb.run_arm, rb.RESULTS_DIR)
+    with tempfile.TemporaryDirectory() as tmp:
+
+        def explode(*args, **kwargs):
+            calls.append(args)
+            raise AssertionError("a dry run sent a request")
+
+        rb.run_arm = explode
+        rb.RESULTS_DIR = Path(tmp)
+        try:
+            sys.argv = [
+                "run_benchmark.py",
+                "--dry-run",
+                "--rpm",
+                "20",
+                "--embed-base-url-b",
+                "http://127.0.0.1:9999/v1",
+                "--embed-model-b",
+                "model-b",
+            ]
+            with scoped_env(
+                NAN_API_KEY="sk-test",
+                NAN_BASE_URL="https://embed-a.invalid/v1",
+                NAN_EMBED_API_KEY_B="local-key",
+            ):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    assert rb.main() == 0, "a dry run must succeed without a credential being spent"
+        finally:
+            rb.run_arm = saved[1]
+            rb.RESULTS_DIR = saved[2]
+            sys.argv = saved[0]
+
+        text = out.getvalue()
+        assert calls == [], "the dry run reached the request loop"
+        assert "dry run" in text, text
+        assert "embed-a.invalid" in text and "127.0.0.1:9999" in text, text
+        assert "sk-test" not in text and "local-key" not in text, (
+            f"a credential leaked into the dry run: {text}"
+        )
+        assert "estimate:" in text and "budget window" in text, text
+        assert list(Path(tmp).iterdir()) == [], "a dry run wrote artifacts"
+    print("  [PASS] dry run prints the plan and spends nothing")
+
+
+def test_main_records_the_cost_and_publishes_only_a_clean_run():
+    """The artifacts must carry the cost, and a throttled run must not publish."""
+    import run_benchmark as rb
+
+    class StubEngine:
+        def __init__(self, path):
+            pass
+
+        def search(self, query, k=10):
+            return []
+
+    throttle_arm = {"name": None}
+
+    def fake_run_arm(arm, retriever, query, candidates, top_k):
+        budget = getattr(getattr(retriever, "provider", None), "budget", None)
+        if budget is not None:
+            budget.note_request("rerank", paced=True)
+            if arm == throttle_arm["name"]:
+                budget.note_throttle("rerank")
+        return [1], 1.0
+
+    saved = (sys.argv, rb.run_arm, rb.EngramEngine, rb.RESULTS_DIR, rb.bootstrap_metrics)
+    rb.EngramEngine = StubEngine
+    rb.run_arm = fake_run_arm
+    rb.bootstrap_metrics = lambda *a, **k: {}
+    with tempfile.TemporaryDirectory() as tmp:
+        rb.RESULTS_DIR = Path(tmp)
+        try:
+            with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://embed-a.invalid/v1"):
+                sys.argv = ["run_benchmark.py", "--rpm", "0"]
+                with contextlib.redirect_stdout(io.StringIO()):
+                    assert rb.main() == 0
+                clean = json.loads((Path(tmp) / "summary.json").read_text(encoding="utf-8"))
+                assert (Path(tmp) / "latest.md").exists()
+
+                assert clean["requests"]["rerank_requests"] > 0, clean.get("requests")
+                assert clean["estimate"]["rerank_requests"] > 0, clean.get("estimate")
+                assert clean["metadata"]["rpm"] == 0
+
+                # Same run, one arm throttled: it must not overwrite what published.
+                throttle_arm["name"] = "semantic"
+                sys.argv = ["run_benchmark.py", "--rpm", "0"]
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    assert rb.main() == 0
+                assert "throttle:" in out.getvalue(), out.getvalue()
+                assert (Path(tmp) / "scratch-summary.json").exists(), (
+                    "a throttled run overwrote the published artifact"
+                )
+                scratch = json.loads(
+                    (Path(tmp) / "scratch-summary.json").read_text(encoding="utf-8")
+                )
+                assert scratch["throttling"]["total"] > 0
+                published = json.loads((Path(tmp) / "summary.json").read_text(encoding="utf-8"))
+                assert published["throttling"]["total"] == 0, (
+                    "the published artifact was replaced by a throttled run"
+                )
+        finally:
+            (
+                sys.argv,
+                rb.run_arm,
+                rb.EngramEngine,
+                rb.RESULTS_DIR,
+                rb.bootstrap_metrics,
+            ) = saved
+    print("  [PASS] artifacts carry the cost; a throttled run publishes nothing")
+
+
 def test_aggregate_drops_an_arm_or_metric_missing_from_a_run():
     """A distribution over different things is not a distribution."""
     from aggregate_runs import aggregate
@@ -599,6 +1251,22 @@ if __name__ == "__main__":
         test_default_invocation_builds_the_same_arms_as_before()
         test_ab_comparison_reuses_the_harness_metrics_and_adds_latency()
         test_ab_section_reaches_the_report_only_when_both_arms_ran()
+        test_rerank_depth_flag_reaches_both_semantic_arms()
+        test_rerank_depth_experiment_never_overwrites_published_evidence()
+        test_aggregate_reports_median_and_spread_across_runs()
+        test_aggregate_drops_an_arm_or_metric_missing_from_a_run()
+        test_rpm_is_parsed_from_flag_then_environment()
+        test_one_budget_governs_every_remote_arm()
+        test_token_bucket_allows_a_burst_then_paces()
+        test_loopback_endpoints_are_never_paced()
+        test_a_429_is_recorded_never_swallowed()
+        test_throttling_reaches_the_summary_the_json_and_the_ab_table()
+        test_aggregate_refuses_a_throttled_run_unless_forced()
+        test_requests_are_counted_per_arm_and_capability()
+        test_run_cost_is_estimated_before_it_is_spent()
+        test_the_estimate_gates_a_run_that_exceeds_the_window()
+        test_dry_run_prints_the_plan_and_spends_nothing()
+        test_main_records_the_cost_and_publishes_only_a_clean_run()
         print("All bench tests passed.")
     except Exception:
         import traceback
