@@ -175,9 +175,13 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 
 | Env variable | Default | Meaning |
 |---|---|---|
-| `NAN_API_KEY` | unset | NaN key (`sk-…`). Without it the module runs on the keyword fallback |
-| `NAN_BASE_URL` | `https://api.nan.builders/v1` | NaN OpenAI-compatible base URL |
+| `NAN_API_KEY` | unset | shared key (`sk-…`), used by whichever capability has no key of its own. Without an embed key the module runs on the keyword fallback |
+| `NAN_BASE_URL` | `https://api.nan.builders/v1` | shared OpenAI-compatible base URL, used by whichever capability has no URL of its own |
+| `NAN_EMBED_BASE_URL` | falls back to `NAN_BASE_URL` | embeddings endpoint — point it at any OpenAI-compatible server to move embeddings alone |
+| `NAN_EMBED_API_KEY` | falls back to `NAN_API_KEY` | credential for the embeddings endpoint |
 | `NAN_EMBED_MODEL` | `qwen3-embedding` | embeddings model (4096 dims, unmetered) |
+| `NAN_RERANK_BASE_URL` | falls back to `NAN_BASE_URL` | rerank endpoint |
+| `NAN_RERANK_API_KEY` | falls back to `NAN_API_KEY` | credential for the rerank endpoint |
 | `NAN_RERANK_MODEL` | `rerank` | rerank model (Qwen3-Reranker-8B, unmetered) |
 | `NAN_TIMEOUT` | `30` | per-request timeout, seconds |
 | `NAN_TELEMETRY_PATH` | unset | **opt-in** runtime telemetry: set a JSONL path and every tool call appends one event (see below) |
@@ -191,14 +195,38 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 
 > NaN's embeddings and rerank consume **zero credits** (unmetered) — the semantic layer is free to run.
 
+### Embeddings locally, rerank on NaN
+
+Each capability resolves its own endpoint, credential and model, first match wins, so embeddings can run
+on a local OpenAI-compatible server while rerank stays remote — no code change, and no default moves:
+
+```bash
+# Embeddings: the local server (any OpenAI-compatible /v1)
+export NAN_EMBED_BASE_URL="http://127.0.0.1:8000/v1"
+export NAN_EMBED_MODEL="qwen3-embedding"
+export NAN_EMBED_API_KEY="<whatever key your local server expects>"
+
+# Rerank: stays on NaN
+export NAN_RERANK_BASE_URL="https://api.nan.builders/v1"
+export NAN_RERANK_MODEL="rerank"
+export NAN_RERANK_API_KEY="$(security find-generic-password -s NAN_KEY -w)"
+```
+
+`NAN_TIMEOUT`, `NAN_MAX_RETRIES` and `NAN_MAX_RETRY_WAIT` stay shared by both. The embedding cache follows
+the endpoint that actually produces the vectors: changing `NAN_EMBED_BASE_URL` or `NAN_EMBED_MODEL` starts
+a fresh set of entries, while changing the rerank endpoint costs nothing — rerank produces no vectors. The
+embed credential is what makes the provider usable at all: a configuration with only a rerank key cannot
+embed, so it runs the keyword fallback instead of failing on every call.
+
 ### Loading the key from the OS keychain
 
 ```bash
 export NAN_API_KEY="$(security find-generic-password -s NAN_KEY -w)"
 ```
 
-The module only ever reads `NAN_API_KEY`; it never touches the keychain itself. A timeout is always set,
-because a hang is not graceful degradation.
+The module only ever reads these variables from the environment; it never touches the keychain itself and
+never reads a credential from a settings file. A timeout is always set, because a hang is not graceful
+degradation.
 
 ## Graceful degradation
 
