@@ -1,3 +1,5 @@
+import contextlib
+import os
 import sys
 import math
 
@@ -8,6 +10,61 @@ try:
 except ImportError as e:
     print(f"Import error: {e}")
     sys.exit(1)
+
+
+# Every endpoint knob the providers or the bench read. A leftover variable from
+# the caller's shell would silently decide which arms a test builds.
+_ENDPOINT_ENV_VARS = (
+    "NAN_API_KEY",
+    "NAN_BASE_URL",
+    "NAN_TIMEOUT",
+    "NAN_MAX_RETRIES",
+    "NAN_MAX_RETRY_WAIT",
+    "NAN_EMBED_BASE_URL",
+    "NAN_EMBED_API_KEY",
+    "NAN_EMBED_MODEL",
+    "NAN_RERANK_BASE_URL",
+    "NAN_RERANK_API_KEY",
+    "NAN_RERANK_MODEL",
+    "NAN_EMBED_BASE_URL_B",
+    "NAN_EMBED_API_KEY_B",
+    "NAN_EMBED_MODEL_B",
+)
+
+
+@contextlib.contextmanager
+def scoped_env(**values):
+    """A clean endpoint environment for one test, restored on the way out."""
+    saved = dict(os.environ)
+    try:
+        for name in _ENDPOINT_ENV_VARS:
+            os.environ.pop(name, None)
+        for name, value in values.items():
+            if value is not None:
+                os.environ[name] = value
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+def _engine():
+    """The real corpus, because the arm set depends on it being loadable."""
+    from engram_engine import EngramEngine
+    from run_benchmark import BENCH_DIR
+
+    return EngramEngine(BENCH_DIR / "corpus.jsonl")
+
+
+def _offline(provider, marker):
+    """A provider with its two network calls replaced by markers.
+
+    The cache-identity test measures vector identity, so the transport is
+    irrelevant and must never reach a live endpoint.
+    """
+    provider.embed = lambda texts: [[float(marker), 0.0] for _ in texts]
+    provider.rerank = lambda query, docs: []
+    return provider
 
 def test_metrics():
     # Test Data
@@ -124,12 +181,306 @@ def test_engram_engine_scores_are_positive_and_normalised():
     assert all("bm25_raw" in r for r in results), "raw bm25 should stay available for debugging"
 
 
+def test_second_embed_endpoint_flag_reaches_the_arm():
+    """--embed-base-url-b must build a second semantic arm on that endpoint."""
+    from run_benchmark import build_arm_configs, build_parser
+
+    with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://embed-a.invalid/v1"):
+        args = build_parser().parse_args(
+            [
+                "--embed-base-url-b",
+                "http://127.0.0.1:9999/v1",
+                "--embed-model-b",
+                "model-b",
+            ]
+        )
+        arms, provider_a = build_arm_configs(args, _engine())
+
+    assert list(arms) == [
+        "keyword",
+        "semantic",
+        "semantic-b",
+        "engram",
+        "engram+vectors",
+        "engram+pipeline",
+    ], f"unexpected arm set: {list(arms)}"
+
+    arm_a = arms["semantic"]["retriever"]
+    arm_b = arms["semantic-b"]["retriever"]
+    assert arm_b.provider.embed_base_url == "http://127.0.0.1:9999/v1"
+    assert arm_b.provider.embed_model == "model-b"
+    # Only embeddings move: the rerank half stays where the environment put it,
+    # otherwise the A/B would measure two changes at once.
+    assert arm_b.provider.rerank_base_url == provider_a.rerank_base_url
+    assert arm_b.provider.rerank_model == provider_a.rerank_model
+    # Same ranking recipe on both sides, so the endpoint is the only difference.
+    assert type(arm_b.fusion) is type(arm_a.fusion)
+    print("  [PASS] second embed endpoint reaches the arm")
+
+
+def test_second_embed_endpoint_falls_back_to_the_environment():
+    """Flags first, then the NAN_EMBED_*_B variables; nothing declared, no arm."""
+    from run_benchmark import build_parser, second_embed_endpoint
+
+    with scoped_env(
+        NAN_EMBED_BASE_URL_B="http://127.0.0.1:9998/v1",
+        NAN_EMBED_MODEL_B="env-model",
+    ):
+        spec = second_embed_endpoint(build_parser().parse_args([]))
+    assert spec == {
+        "base_url": "http://127.0.0.1:9998/v1",
+        "model": "env-model",
+        "api_key": None,
+    }, f"environment fallback lost: {spec}"
+
+    with scoped_env(
+        NAN_EMBED_BASE_URL_B="http://127.0.0.1:9998/v1",
+        NAN_EMBED_MODEL_B="env-model",
+        NAN_EMBED_API_KEY_B="local-key",
+    ):
+        spec = second_embed_endpoint(
+            build_parser().parse_args(
+                [
+                    "--embed-base-url-b",
+                    "http://127.0.0.1:9997/v1",
+                    "--embed-model-b",
+                    "flag-model",
+                ]
+            )
+        )
+    assert spec == {
+        "base_url": "http://127.0.0.1:9997/v1",
+        "model": "flag-model",
+        "api_key": "local-key",
+    }, f"flags must win over the environment: {spec}"
+
+    # Nothing declared anywhere -> the run is the run we had before.
+    with scoped_env(NAN_API_KEY="sk-test", NAN_EMBED_API_KEY_B="local-key"):
+        assert second_embed_endpoint(build_parser().parse_args([])) is None
+    print("  [PASS] second embed endpoint environment fallback")
+
+
+def test_second_embed_model_without_base_url_is_refused():
+    """A model alone names no endpoint, so the run must stop instead of guessing."""
+    from run_benchmark import build_parser, second_embed_endpoint
+
+    with scoped_env():
+        try:
+            second_embed_endpoint(build_parser().parse_args(["--embed-model-b", "model-b"]))
+        except SystemExit as exc:
+            assert "embed-base-url-b" in str(exc), f"unhelpful message: {exc}"
+        else:
+            raise AssertionError("a model without an endpoint must not be accepted")
+    print("  [PASS] second embed model without endpoint is refused")
+
+
+def test_keyword_fusion_leaves_nothing_to_compare():
+    """--fusion keyword makes both providers the keyword one, so no second arm."""
+    from run_benchmark import build_arm_configs, build_parser
+
+    with scoped_env(NAN_API_KEY="sk-test"):
+        args = build_parser().parse_args(
+            ["--fusion", "keyword", "--embed-base-url-b", "http://127.0.0.1:9999/v1"]
+        )
+        arms, _ = build_arm_configs(args, _engine())
+
+    assert "semantic" in arms
+    assert "semantic-b" not in arms, (
+        "two identical keyword columns must not be published as an A/B"
+    )
+    print("  [PASS] keyword fusion leaves nothing to compare")
+
+
+def test_two_embed_endpoints_do_not_share_cached_vectors():
+    """Two endpoints, two vector spaces: one cache must not answer for the other."""
+    from providers import NaNProvider
+    from run_benchmark import provider_with_embed_endpoint
+    from stores import EmbeddingStore
+
+    with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://embed-a.invalid/v1"):
+        provider_a = _offline(NaNProvider(), marker=1.0)
+        provider_b = _offline(
+            provider_with_embed_endpoint("http://127.0.0.1:9999/v1", "model-b"), marker=2.0
+        )
+
+    assert provider_a.fingerprint() != provider_b.fingerprint(), (
+        "the two arms must not share a vector-space identity: "
+        f"{provider_a.fingerprint()} vs {provider_b.fingerprint()}"
+    )
+
+    # One store, the way a shared cache file would be shared in a real run.
+    text = "same text, two embedding endpoints"
+    store = EmbeddingStore()
+    vec_a = store.vectors(provider_a, [text])
+    vec_b = store.vectors(provider_b, [text])
+
+    assert vec_a != vec_b, "the second endpoint silently reused the first endpoint's vectors"
+    stats = store.stats()
+    assert stats["misses"] == 2 and stats["hits"] == 0, f"expected two misses: {stats}"
+    assert stats["size"] == 2, f"expected one entry per vector space: {stats}"
+    print("  [PASS] two embed endpoints never share cached vectors")
+
+
+def test_default_invocation_builds_the_same_arms_as_before():
+    """With no second endpoint declared, the arm set and --arms/--offline are untouched."""
+    from run_benchmark import build_arm_configs, build_parser, select_arms
+
+    with scoped_env(NAN_API_KEY="sk-test"):
+        arms, _ = build_arm_configs(build_parser().parse_args([]), _engine())
+        assert list(arms) == [
+            "keyword",
+            "semantic",
+            "engram",
+            "engram+vectors",
+            "engram+pipeline",
+        ], f"the default arm set changed: {list(arms)}"
+
+        offline, _ = build_arm_configs(build_parser().parse_args(["--offline"]), _engine())
+        # `--offline` only removes the semantic arm; the LEGO arms are gated on the
+        # key alone, so with a key set they still run. That is today's behaviour,
+        # pinned here so splitting the arms could not quietly change it.
+        assert list(offline) == [
+            "keyword",
+            "engram",
+            "engram+vectors",
+            "engram+pipeline",
+        ], f"--offline changed: {list(offline)}"
+
+        selected = select_arms(arms, build_parser().parse_args(["--arms", "semantic,keyword"]))
+        assert list(selected) == ["keyword", "semantic"], f"--arms changed: {list(selected)}"
+
+        # The fusion mapping moved into a helper; it must still be the historical
+        # one, and the keyword recipe must still be a keyword provider.
+        from fusion import GatedFusion, RRFFusion, WeightedFusion
+        from providers import KeywordProvider
+
+        for name, fusion_type in (
+            ("weighted", WeightedFusion),
+            ("rrf", RRFFusion),
+            ("gated", GatedFusion),
+        ):
+            retriever = build_arm_configs(
+                build_parser().parse_args(["--fusion", name]), _engine()
+            )[0]["semantic"]["retriever"]
+            assert type(retriever.fusion) is fusion_type, f"--fusion {name} changed"
+        keyword_arm = build_arm_configs(
+            build_parser().parse_args(["--fusion", "keyword"]), _engine()
+        )[0]["semantic"]["retriever"]
+        assert isinstance(keyword_arm.provider, KeywordProvider), "--fusion keyword changed"
+
+    with scoped_env():
+        offline_no_key, _ = build_arm_configs(
+            build_parser().parse_args(["--offline"]), _engine()
+        )
+        assert list(offline_no_key) == ["keyword"], f"--offline without a key: {list(offline_no_key)}"
+    print("  [PASS] default invocation builds the same arms")
+
+
+def _ab_rows():
+    """Two arms, three queries: the first arm ranks the target first, the second doesn't."""
+    from run_benchmark import METRICS
+
+    return [
+        {
+            "arm": arm,
+            "query": query,
+            "class": "lexical",
+            "relevant": [1],
+            "retrieved": retrieved,
+            "latency_ms": latency,
+            "error": None,
+            **{name: fn([1], retrieved) for name, fn in METRICS.items()},
+        }
+        for arm, latency, retrieved in (
+            ("semantic", 100.0, [1, 2]),
+            ("semantic-b", 10.0, [2, 1]),
+        )
+        for query in ("q1", "q2", "q3")
+    ]
+
+
+def test_ab_comparison_reuses_the_harness_metrics_and_adds_latency():
+    """The two-endpoint table must not be a second metric implementation."""
+    from run_benchmark import METRICS, render_ab_comparison, summarize, summarize_ab
+
+    arm_names = ["semantic", "semantic-b"]
+    metric_names = list(METRICS)
+    rows = _ab_rows()
+
+    report = summarize(rows, arm_names, metric_names, ("lexical",))
+    ab = summarize_ab(report, rows, arm_names, metric_names)
+
+    for arm in arm_names:
+        for name in metric_names:
+            assert ab["arms"][arm][name] == report["arms"][arm][name], (
+                f"{arm} {name} must come from summarize(), not be recomputed"
+            )
+        assert ab["arms"][arm]["latency_p50_ms"] == report["arms"][arm]["p50_latency_ms"]
+        assert ab["arms"][arm]["latency_p95_ms"] == report["arms"][arm]["p95_latency_ms"]
+    assert ab["arms"]["semantic"]["latency_mean_ms"] == 100.0
+    assert ab["arms"]["semantic-b"]["latency_mean_ms"] == 10.0
+
+    table = "\n".join(render_ab_comparison(ab))
+    for expected in ("`semantic`", "`semantic-b`", "| recall@1 |", "latency mean", "latency p95"):
+        assert expected in table, f"missing {expected!r} in:\n{table}"
+    assert "100.0 ms" in table and "10.0 ms" in table, f"latency missing:\n{table}"
+    print("  [PASS] A/B comparison reuses metrics and adds latency")
+
+
+def test_ab_section_reaches_the_report_only_when_both_arms_ran():
+    """One run, two embedding endpoints, both described from the providers that ran."""
+    from run_benchmark import (
+        METRICS,
+        attach_ab_comparison,
+        build_arm_configs,
+        build_parser,
+        select_arms,
+        summarize,
+    )
+
+    metric_names = list(METRICS)
+    rows = _ab_rows()
+    arm_names = ["semantic", "semantic-b"]
+
+    with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://embed-a.invalid/v1"):
+        args = build_parser().parse_args(
+            ["--embed-base-url-b", "http://127.0.0.1:9999/v1", "--embed-model-b", "model-b"]
+        )
+        arms, _ = build_arm_configs(args, _engine())
+        report = summarize(rows, arm_names, metric_names, ("lexical",))
+        assert attach_ab_comparison(report, rows, arms, metric_names) is True
+
+    ab = report["ab_comparison"]["arms"]
+    assert ab["semantic"]["embed_base_url"] == "https://embed-a.invalid/v1"
+    assert ab["semantic-b"]["embed_base_url"] == "http://127.0.0.1:9999/v1"
+    assert ab["semantic-b"]["embed_model"] == "model-b"
+    assert ab["semantic"]["cache_identity"] != ab["semantic-b"]["cache_identity"], (
+        "two endpoints must be reported under two cache identities"
+    )
+    assert "ab_comparison" in report and report["ab_comparison"]["arms"]["semantic"]["recall@1"] == 1.0
+
+    # A filtered run that never built the second arm gets no A/B section.
+    filtered = select_arms(arms, build_parser().parse_args(["--arms", "semantic"]))
+    single = summarize(rows, ["semantic"], metric_names, ("lexical",))
+    assert attach_ab_comparison(single, rows, filtered, metric_names) is False
+    assert "ab_comparison" not in single
+    print("  [PASS] A/B section reaches the report only with both arms")
+
+
 if __name__ == "__main__":
     # Runner last, so every test above is defined before it is called.
     try:
         test_metrics()
         test_wiring()
         test_engram_engine_scores_are_positive_and_normalised()
+        test_second_embed_endpoint_flag_reaches_the_arm()
+        test_second_embed_endpoint_falls_back_to_the_environment()
+        test_second_embed_model_without_base_url_is_refused()
+        test_keyword_fusion_leaves_nothing_to_compare()
+        test_two_embed_endpoints_do_not_share_cached_vectors()
+        test_default_invocation_builds_the_same_arms_as_before()
+        test_ab_comparison_reuses_the_harness_metrics_and_adds_latency()
+        test_ab_section_reaches_the_report_only_when_both_arms_ran()
         print("All bench tests passed.")
     except Exception:
         import traceback

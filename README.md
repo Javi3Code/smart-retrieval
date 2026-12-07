@@ -180,6 +180,9 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 | `NAN_EMBED_BASE_URL` | falls back to `NAN_BASE_URL` | embeddings endpoint — point it at any OpenAI-compatible server to move embeddings alone |
 | `NAN_EMBED_API_KEY` | falls back to `NAN_API_KEY` | credential for the embeddings endpoint |
 | `NAN_EMBED_MODEL` | `qwen3-embedding` | embeddings model (4096 dims, unmetered) |
+| `NAN_EMBED_BASE_URL_B` | unset | **benchmark only**: second embeddings endpoint for the A/B (`--embed-base-url-b`). The provider never reads it |
+| `NAN_EMBED_MODEL_B` | unset | **benchmark only**: embeddings model for that second endpoint (`--embed-model-b`) |
+| `NAN_EMBED_API_KEY_B` | falls back to the embed key | **benchmark only**: credential for that second endpoint |
 | `NAN_RERANK_BASE_URL` | falls back to `NAN_BASE_URL` | rerank endpoint |
 | `NAN_RERANK_API_KEY` | falls back to `NAN_API_KEY` | credential for the rerank endpoint |
 | `NAN_RERANK_MODEL` | `rerank` | rerank model (Qwen3-Reranker-8B, unmetered) |
@@ -343,6 +346,19 @@ python3 bench/run_benchmark.py        # full run: publishes the evidence below
 python3 bench/make_charts.py          # rebuilds the SVGs from bench/results/summary.json
 python3 bench/audit_queries.py        # proves paraphrases share no content word
 ```
+
+**Local embeddings vs remote, in one run.** Two manual runs diffed by hand cannot promise the same
+queries, the same candidate pool or the same reranker. Declare a second embeddings endpoint and both
+semantic arms are measured in one session, side by side with mean/p50/p95 latency:
+
+```bash
+export NAN_API_KEY="$(security find-generic-password -s NAN_KEY -w)"   # rerank stays here
+python3 bench/run_benchmark.py --embed-base-url-b http://127.0.0.1:8000/v1 --embed-model-b qwen3-embedding
+```
+
+Flags fall back to `NAN_EMBED_BASE_URL_B` / `NAN_EMBED_MODEL_B` / `NAN_EMBED_API_KEY_B`. Those variables
+are read by the benchmark, never by the provider, and without one declared the run is byte-for-byte the
+run above. See [bench/README.md](bench/README.md#two-embedding-endpoints-in-one-run).
 
 ![Retrieval ablation](bench/results/ablation.svg)
 

@@ -1,0 +1,4 @@
+# A/B of two embedding endpoints: the full per-query report is regenerable and
+# large, so it stays out of git. Its small siblings (ab.md, ab-summary.json) are
+# the evidence a local-versus-remote decision cites and are kept committable.
+results/ab.json

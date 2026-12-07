@@ -16,11 +16,18 @@ Experiment design (the whole point):
     keyword returns nothing to rerank. That collapse is the finding, not an
     oversight.
 
+    A second embeddings endpoint (--embed-base-url-b) adds arm "semantic-b"
+    next to "semantic": same queries, same candidate pool, same reranker, only
+    the embeddings endpoint differs. That is the local-versus-remote decision
+    measured in one run instead of two runs diffed by hand.
+
 Usage:
     python3 bench/run_benchmark.py              # both arms (needs NAN_API_KEY)
     python3 bench/run_benchmark.py --offline    # keyword arm only
     python3 bench/run_benchmark.py --fusion gated  # test gated fusion
     python3 bench/run_benchmark.py --arms engram,keyword  # ablation
+    python3 bench/run_benchmark.py --embed-base-url-b http://127.0.0.1:8000/v1 \
+        --embed-model-b qwen3-embedding        # A/B of two embedding endpoints
 """
 
 from __future__ import annotations
@@ -49,6 +56,12 @@ from fusion import RRFFusion, WeightedFusion, KeywordOnlyFusion, GatedFusion
 from engram_engine import EngramEngine
 
 TOKEN_RE = re.compile(r"[a-z0-9_]+")
+
+# The two arms the A/B compares. Names, never endpoints: which endpoint a run
+# used is configuration, and the report reads it back from the provider.
+SEMANTIC_ARM = "semantic"
+SECOND_EMBED_ARM = "semantic-b"
+AB_ARMS = (SEMANTIC_ARM, SECOND_EMBED_ARM)
 
 # Deliberately small: enough to stop "the/and/de/la" from carrying a match,
 # not a tuned IR pipeline. The baseline should be ordinary, not sabotaged or
@@ -274,6 +287,181 @@ def run_arm(arm: str, retriever, query: str, candidates: list[dict], top_k: int)
     return ids, elapsed_ms
 
 
+def provider_with_embed_endpoint(
+    base_url: str,
+    model: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> NaNProvider:
+    """A provider whose embeddings go to *base_url*, rerank untouched.
+
+    ``NaNProvider`` resolves every capability from the environment in
+    ``__init__``, so the A/B endpoint is applied to the instance here instead of
+    through a new constructor: the provider stays configuration-driven, the
+    bench states the override explicitly, and ``fingerprint()`` follows
+    ``embed_base_url``/``embed_model`` on its own. That last part is what keeps
+    the two arms' embedding caches apart -- a shared identity would serve one
+    endpoint's vectors for the other, which is a wrong answer, not a slow one.
+    """
+    provider = NaNProvider()
+    provider.embed_base_url = base_url.rstrip("/")
+    if model:
+        provider.embed_model = model
+    if api_key:
+        provider.embed_api_key = api_key
+    return provider
+
+
+def second_embed_endpoint(args: argparse.Namespace) -> Optional[dict]:
+    """The optional second embeddings endpoint for the A/B, or ``None``.
+
+    Flags win over the environment, and the variables mirror the ones the
+    provider already resolves (``NAN_EMBED_BASE_URL``/``NAN_EMBED_MODEL``) with
+    a ``_B`` suffix marking the second endpoint of one run. The bench reads
+    them; the provider never does, so an ordinary run is unaffected.
+    """
+    base_url = args.embed_base_url_b or os.environ.get("NAN_EMBED_BASE_URL_B")
+    model = args.embed_model_b or os.environ.get("NAN_EMBED_MODEL_B")
+    api_key = os.environ.get("NAN_EMBED_API_KEY_B")
+    if not base_url:
+        if model:
+            raise SystemExit(
+                "error: --embed-model-b needs --embed-base-url-b "
+                "(or NAN_EMBED_BASE_URL_B), because a model alone names no endpoint"
+            )
+        return None
+    return {"base_url": base_url, "model": model, "api_key": api_key}
+
+
+def build_semantic_retriever(provider, fusion_name: Optional[str]) -> SmartRetrieval:
+    """The semantic arm for *provider*, with the fusion the run asked for.
+
+    One recipe for both embedding endpoints: if the two sides fused
+    differently, the A/B would report the fusion as the difference.
+    """
+    if fusion_name == "keyword":
+        return SmartRetrieval(provider=KeywordProvider())
+    if fusion_name == "weighted":
+        return SmartRetrieval(provider=provider, fusion=WeightedFusion())
+    if fusion_name == "rrf":
+        return SmartRetrieval(provider=provider, fusion=RRFFusion())
+    if fusion_name == "gated":
+        return SmartRetrieval(provider=provider, fusion=GatedFusion(RRFFusion()))
+    return SmartRetrieval(provider=provider)
+
+
+def build_arm_configs(args: argparse.Namespace, engine: EngramEngine):
+    """Every arm this run asks for, plus the provider the LEGO arms reuse.
+
+    Kept out of ``main`` so the arm set is inspectable without running 75
+    queries: for an A/B, *which* arms exist and what they embed against is the
+    whole measurement. Construction stays offline -- ``is_available()`` never
+    probes.
+    """
+    arm_configs: dict[str, object] = {
+        "keyword": {"retriever": SmartRetrieval(provider=KeywordProvider())}
+    }
+    provider: Optional[NaNProvider] = None
+
+    if args.offline:
+        print("offline: keyword arm only (semantic arm needs NAN_API_KEY)")
+    elif not os.environ.get("NAN_API_KEY"):
+        print("warning: NAN_API_KEY is not set -> semantic arm skipped")
+        print('hint: export NAN_API_KEY="$(security find-generic-password -s NAN_KEY -w)"')
+    else:
+        provider = NaNProvider()
+        if not provider.is_available():
+            print("warning: NaN provider reported unavailable -> semantic arm skipped")
+        else:
+            arm_configs[SEMANTIC_ARM] = {
+                "retriever": build_semantic_retriever(provider, args.fusion)
+            }
+
+    second = second_embed_endpoint(args)
+    if second is not None:
+        if args.offline:
+            print("note: --offline requested -> second embedding endpoint not measured")
+        elif args.fusion == "keyword":
+            # `--fusion keyword` swaps both providers for the keyword one, so a
+            # second arm would be the first arm under another name: two identical
+            # columns look like a result and are not one.
+            print(
+                "note: --fusion keyword leaves nothing to compare -> "
+                "second embedding endpoint not measured"
+            )
+        else:
+            provider_b = provider_with_embed_endpoint(**second)
+            if not provider_b.is_available():
+                print(
+                    "warning: second embedding endpoint has no credential "
+                    "(set NAN_EMBED_API_KEY_B) -> arm 'semantic-b' skipped"
+                )
+            else:
+                retriever_b = build_semantic_retriever(provider_b, args.fusion)
+                # Two columns over one endpoint would look like a result and be
+                # none: say so instead of printing a delta of zero.
+                if (
+                    provider is not None
+                    and provider_b.fingerprint() == provider.fingerprint()
+                ):
+                    print(
+                        "warning: both semantic arms embed with the same endpoint and "
+                        "model -> the A/B compares nothing"
+                    )
+                arm_configs[SECOND_EMBED_ARM] = {"retriever": retriever_b}
+
+    # Add LEGO arms
+    if os.environ.get("NAN_API_KEY"):
+        # engram
+        arm_configs["engram"] = {"retriever": LegoRetriever(engine, mode="engram")}
+
+        # engram+vectors (cosine only)
+        arm_configs["engram+vectors"] = {
+            "retriever": LegoRetriever(
+                engine,
+                mode="engram+vectors",
+                provider=provider,
+                fusion=WeightedFusion(w_keyword=0.0, w_semantic=1.0, w_rerank=0.0),
+            )
+        }
+
+        # engram+pipeline (full)
+        arm_configs["engram+pipeline"] = {
+            "retriever": LegoRetriever(
+                engine,
+                mode="engram+pipeline",
+                provider=provider,
+            )
+        }
+
+    return arm_configs, provider
+
+
+def select_arms(arm_configs: dict, args: argparse.Namespace) -> dict:
+    """Apply ``--arms`` to the configured set, keeping configuration order."""
+    if not args.arms:
+        return arm_configs
+    selected = args.arms.split(",")
+    return {a: c for a, c in arm_configs.items() if a in selected}
+
+
+def embed_endpoint_info(retriever) -> dict:
+    """What an arm actually embeds with, read from the provider that ran.
+
+    Not from the flags: a report must describe the run, not the intent, and
+    ``fingerprint()`` is the same identity the embedding cache keys on, so two
+    columns can be told apart without re-reading the command line.
+    """
+    provider = getattr(retriever, "provider", None)
+    if provider is None:
+        return {}
+    return {
+        "provider": provider.name(),
+        "embed_base_url": getattr(provider, "embed_base_url", None),
+        "embed_model": getattr(provider, "embed_model", None),
+        "cache_identity": provider.fingerprint(),
+    }
+
+
 class LegoRetriever:
     """
     A composite retriever for the LEGO ablation.
@@ -408,7 +596,54 @@ def summarize(rows: list[dict], arm_names: list[str], metric_names: list[str], c
     return out
 
 
-def main() -> int:
+def summarize_ab(report: dict, rows: list[dict], arm_names: list[str], metric_names: list[str]) -> dict:
+    """Quality and latency side by side for the two embedding endpoints.
+
+    Quality and the p50/p95 percentiles are read from ``summarize()``'s own
+    aggregates, so the comparison cannot drift from the standard table and there
+    is no second metric implementation to keep in step. Only the mean latency is
+    added: the standard table carries p50/p95, and a cost comparison wants the
+    mean of the same per-query measurements.
+    """
+    out: dict = {"arms": {}}
+    for arm in arm_names:
+        block = (report.get("arms") or {}).get(arm) or {}
+        arm_rows = [r for r in rows if r["arm"] == arm and r.get("error") is None]
+        if block.get("status") == "no_data" or not arm_rows:
+            out["arms"][arm] = {"status": "no_data"}
+            continue
+        entry: dict = {"queries": block.get("queries", len(arm_rows))}
+        for m in metric_names:
+            if m in block:
+                entry[m] = block[m]
+        entry["latency_mean_ms"] = statistics.fmean(r["latency_ms"] for r in arm_rows)
+        entry["latency_p50_ms"] = block["p50_latency_ms"]
+        entry["latency_p95_ms"] = block["p95_latency_ms"]
+        out["arms"][arm] = entry
+    return out
+
+
+def attach_ab_comparison(
+    report: dict, rows: list[dict], arm_configs: dict, metric_names: list[str]
+) -> bool:
+    """Add the two-endpoint section, only when both arms actually ran.
+
+    Returns whether it was added. An A/B whose second arm was filtered out by
+    ``--arms``, skipped for want of a credential, or lost to ``--offline`` must
+    not print an empty comparison that reads like a measurement.
+    """
+    ab_arms = [a for a in AB_ARMS if a in (report.get("arms") or {}) and a in arm_configs]
+    if len(ab_arms) != 2:
+        return False
+    report["ab_comparison"] = summarize_ab(report, rows, ab_arms, metric_names)
+    for arm in ab_arms:
+        report["ab_comparison"]["arms"][arm].update(
+            embed_endpoint_info(arm_configs[arm]["retriever"])
+        )
+    return True
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--corpus", default=str(BENCH_DIR / "corpus.jsonl"))
     parser.add_argument("--queries", default=str(BENCH_DIR / "queries.jsonl"))
@@ -416,6 +651,24 @@ def main() -> int:
     parser.add_argument("--offline", action="store_true", help="keyword arm only")
     parser.add_argument("--fusion", choices=["keyword", "weighted", "rrf", "gated"], help="fusion strategy")
     parser.add_argument("--arms", help="comma-separated list of arms to run")
+    # Second embeddings endpoint for the A/B. The variables mirror the provider's
+    # own vocabulary with a `_B` suffix; only the bench reads them.
+    parser.add_argument(
+        "--embed-base-url-b",
+        metavar="URL",
+        help="embeddings endpoint for the second semantic arm "
+        "(default: $NAN_EMBED_BASE_URL_B; without it no second arm is run)",
+    )
+    parser.add_argument(
+        "--embed-model-b",
+        metavar="MODEL",
+        help="embeddings model for the second semantic arm (default: $NAN_EMBED_MODEL_B)",
+    )
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
     args = parser.parse_args()
 
     try:
@@ -435,68 +688,21 @@ def main() -> int:
     # Initialize Engram Engine
     engine = EngramEngine(Path(args.corpus))
 
-    # Determine arms
-    arm_configs: dict[str, object] = {"keyword": {"retriever": SmartRetrieval(provider=KeywordProvider())}}
-    
-    if args.offline:
-        print("offline: keyword arm only (semantic arm needs NAN_API_KEY)")
-    elif not os.environ.get("NAN_API_KEY"):
-        print("warning: NAN_API_KEY is not set -> semantic arm skipped")
-        print('hint: export NAN_API_KEY="$(security find-generic-password -s NAN_KEY -w)"')
-    else:
-        provider = NaNProvider()
-        if not provider.is_available():
-            print("warning: NaN provider reported unavailable -> semantic arm skipped")
-        else:
-            # Configure semantic arm based on requested fusion
-            if args.fusion == "keyword":
-                arm_configs["semantic"] = {"retriever": SmartRetrieval(provider=KeywordProvider())}
-            elif args.fusion == "weighted":
-                arm_configs["semantic"] = {"retriever": SmartRetrieval(provider=provider, fusion=WeightedFusion())}
-            elif args.fusion == "rrf":
-                arm_configs["semantic"] = {"retriever": SmartRetrieval(provider=provider, fusion=RRFFusion())}
-            elif args.fusion == "gated":
-                arm_configs["semantic"] = {"retriever": SmartRetrieval(provider=provider, fusion=GatedFusion(RRFFusion()))}
-            else:
-                # Default (no fusion argument, or None)
-                arm_configs["semantic"] = {"retriever": SmartRetrieval(provider=provider)}
-
-    # Add LEGO arms
-    if os.environ.get("NAN_API_KEY"):
-        # engram
-        arm_configs["engram"] = {"retriever": LegoRetriever(engine, mode="engram")}
-        
-        # engram+vectors (cosine only)
-        arm_configs["engram+vectors"] = {
-            "retriever": LegoRetriever(
-                engine, 
-                mode="engram+vectors", 
-                provider=provider, 
-                fusion=WeightedFusion(w_keyword=0.0, w_semantic=1.0, w_rerank=0.0)
-            )
-        }
-        
-        # engram+pipeline (full)
-        arm_configs["engram+pipeline"] = {
-            "retriever": LegoRetriever(
-                engine, 
-                mode="engram+pipeline", 
-                provider=provider
-            )
-        }
+    # Determine arms (and the provider the LEGO arms reuse)
+    arm_configs, _ = build_arm_configs(args, engine)
 
     # Publishing rule: only a run that covers every configured arm may overwrite
-    # the committed evidence. Running `--offline` or a subset is a convenience
-    # command, and it used to silently clobber the published ablation with a
-    # keyword-only result; it now writes to a scratch filename instead.
+    # the committed evidence. Running `--offline`, a subset, or an A/B of two
+    # embedding endpoints is a convenience command, and it used to silently
+    # clobber the published ablation with a keyword-only result; those now write
+    # to a scratch filename instead.
     all_arms = set(arm_configs)
-    if args.arms:
-        selected_arms = args.arms.split(",")
-        arm_configs = {a: c for a, c in arm_configs.items() if a in selected_arms}
+    arm_configs = select_arms(arm_configs, args)
     # `--offline` reduces the configured arms to one, so "covers every configured
-    # arm" is not enough: publishing requires the full, unflagged run.
-    publish = (not args.offline) and (not args.arms)
-    results_slug = "latest" if publish else "scratch"
+    # arm" is not enough: publishing requires the full, unflagged run. An A/B
+    # run adds an arm, which is an experiment, not the published ablation.
+    ab_run = SECOND_EMBED_ARM in all_arms
+    publish = (not args.offline) and (not args.arms) and (not ab_run)
 
     print(f"corpus={len(corpus)} queries={len(queries)} arms={list(arm_configs.keys())} top_k={args.top_k} fusion={args.fusion}")
 
@@ -556,6 +762,9 @@ def main() -> int:
 
     report = summarize(rows, list(arm_configs.keys()), metric_names, class_names, engram_ceiling)
     report.update(report_extra)
+    # Side-by-side view of the two embedding endpoints, only when both arms ran.
+    attach_ab_comparison(report, rows, arm_configs, metric_names)
+    results_slug = "latest" if publish else ("ab" if "ab_comparison" in report else "scratch")
     report["metadata"] = {
         "corpus_size": len(corpus),
         "query_count": len(queries),
@@ -589,9 +798,60 @@ def main() -> int:
     (RESULTS_DIR / f"{results_slug}.md").write_text(render_markdown(report), encoding="utf-8")
     print(f"\nwrote {RESULTS_DIR}/{results_slug}.md and {results_slug}.json")
     if not publish:
-        print("note: subset run -> committed evidence in latest.*/summary.json was left untouched")
+        if "ab_comparison" in report:
+            print("note: A/B run -> committed evidence in latest.*/summary.json was left untouched")
+        else:
+            print("note: subset run -> committed evidence in latest.*/summary.json was left untouched")
     print(render_markdown(report))
     return 0
+
+
+def render_ab_comparison(ab: dict) -> list[str]:
+    """The two embedding endpoints side by side, quality and latency.
+
+    Rows are the harness's own metrics (``METRICS``), read from the per-arm
+    aggregates ``summarize()`` already produced. The endpoint rows are what make
+    the two columns attributable: a run whose endpoints are not printed is a run
+    nobody can audit later.
+    """
+    arms = ab["arms"]
+    names = list(arms)
+    out = ["## Embedding endpoint A/B", ""]
+    out.append(
+        "Same queries, same candidate pool, same reranker, same session; only the embeddings "
+        "endpoint differs. Quality and percentiles are the ones computed above — this table "
+        "adds the mean latency, not a second measurement."
+    )
+    out.append("")
+    out.append("| | " + " | ".join(f"`{n}`" for n in names) + " |")
+    out.append("| :--- | " + " | ".join("---:" for _ in names) + " |")
+
+    identity_rows = (
+        ("embed endpoint", "embed_base_url"),
+        ("embed model", "embed_model"),
+        ("cache identity", "cache_identity"),
+    )
+    for label, key in identity_rows:
+        cells = [str(arms[n].get(key) if arms[n].get(key) is not None else "n/a") for n in names]
+        out.append(f"| {label} | " + " | ".join(cells) + " |")
+    out.append("| queries | " + " | ".join(str(arms[n].get("queries", 0)) for n in names) + " |")
+
+    for name in METRICS:
+        if not any(name in arms[n] for n in names):
+            continue
+        cells = [f"{arms[n][name]:.3f}" if name in arms[n] else "n/a" for n in names]
+        out.append(f"| {name} | " + " | ".join(cells) + " |")
+
+    latency_rows = (
+        ("latency mean", "latency_mean_ms"),
+        ("latency p50", "latency_p50_ms"),
+        ("latency p95", "latency_p95_ms"),
+    )
+    for label, key in latency_rows:
+        cells = [f"{arms[n][key]:.1f} ms" if key in arms[n] else "n/a" for n in names]
+        out.append(f"| {label} | " + " | ".join(cells) + " |")
+    out.append("")
+    return out
 
 
 def render_markdown(report: dict) -> str:
@@ -607,7 +867,11 @@ def render_markdown(report: dict) -> str:
     out.append("")
     out.append("Both arms rank the **same candidate pool** with the same keyword scores; only the ranking differs.")
     out.append("")
-    
+
+    # A/B of two embeddings endpoints, present only when both arms ran.
+    if report.get("ab_comparison"):
+        out.extend(render_ab_comparison(report["ab_comparison"]))
+
     # Engram Stage Ceiling
     if "engram_first_stage_reachability@40" in report:
         out.append(
