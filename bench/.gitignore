@@ -1,4 +1,11 @@
-# A/B of two embedding endpoints: the full per-query report is regenerable and
-# large, so it stays out of git. Its small siblings (ab.md, ab-summary.json) are
-# the evidence a local-versus-remote decision cites and are kept committable.
+# Generated A/B artifacts are NOT evidence for a public repository: the report
+# embeds the configured embedding endpoints, ports and model ids (and their cache
+# identities), which are local configuration. The published record of a
+# measurement is the sanitised "First measurement (one run)" section in
+# docs/benchmark.md.
+#
+# Ignoring them only takes effect once they are removed from the index; a run
+# still rewrites them locally, and they stay inspectable there.
 results/ab.json
+results/ab.md
+results/ab-summary.json
