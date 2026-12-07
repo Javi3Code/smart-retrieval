@@ -741,7 +741,7 @@ def test_loopback_endpoints_are_never_paced():
     from run_benchmark import PacedNaNProvider
 
     for url in (
-        "http://127.0.0.1:8082/v1",
+        "http://127.0.0.1:9999/v1",
         "http://127.0.1.1/v1",
         "http://localhost:8000/v1",
         "http://[::1]:9999/v1",
@@ -762,7 +762,7 @@ def test_loopback_endpoints_are_never_paced():
     provider._send = lambda *a, **k: {"ok": True}
 
     provider._request(
-        "POST", "/embeddings", {}, base_url="http://127.0.0.1:8082/v1", api_key="k", capability="embed"
+        "POST", "/embeddings", {}, base_url="http://127.0.0.1:9999/v1", api_key="k", capability="embed"
     )
     assert bucket.takes == 0, "the local endpoint was delayed by a budget it does not share"
 
@@ -1013,7 +1013,7 @@ def test_requests_are_counted_per_arm_and_capability():
     provider = PacedNaNProvider(budget=budget)
     provider._send = lambda *a, **k: {"ok": True}
     for capability, base_url in (
-        ("embed", "http://127.0.0.1:8082/v1"),  # local: counted, but unpaced
+        ("embed", "http://127.0.0.1:9999/v1"),  # local: counted, but unpaced
         ("embed", "https://api.nan.builders/v1"),
         ("rerank", "https://api.nan.builders/v1"),
     ):
