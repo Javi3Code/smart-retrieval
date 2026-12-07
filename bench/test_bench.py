@@ -569,6 +569,47 @@ def test_aggregate_reports_median_and_spread_across_runs():
     print("  [PASS] repeated runs aggregate to median and min-max spread")
 
 
+@contextlib.contextmanager
+def stubbed_main(results_dir, run_arm_impl):
+    """``main()`` with the transport, the engine, the bootstrap and the output dir stubbed.
+
+    No test in this file touches the network: ``run_arm`` never reaches a provider,
+    and ``EngramEngine`` is replaced because main() uses it only for its local
+    ceiling. ``results_dir`` is redirected so a test never writes ``bench/results``.
+    """
+    import run_benchmark as rb
+
+    class StubEngine:
+        def __init__(self, path):
+            pass
+
+        def search(self, query, k=10):
+            return []
+
+    class Stub:
+        argv = []
+
+        def result(self):
+            sys.argv = list(self.argv)
+            return rb.main()
+
+    saved = (sys.argv, rb.run_arm, rb.EngramEngine, rb.RESULTS_DIR, rb.bootstrap_metrics)
+    rb.EngramEngine = StubEngine
+    rb.run_arm = run_arm_impl
+    rb.bootstrap_metrics = lambda *args, **kwargs: {}
+    rb.RESULTS_DIR = Path(results_dir)
+    try:
+        yield Stub()
+    finally:
+        (
+            sys.argv,
+            rb.run_arm,
+            rb.EngramEngine,
+            rb.RESULTS_DIR,
+            rb.bootstrap_metrics,
+        ) = saved
+
+
 def _recording_bucket():
     """A bucket that records how often it was asked to spend a token."""
 
@@ -618,6 +659,10 @@ def test_rpm_is_parsed_from_flag_then_environment():
     readme = (BENCH_DIR / "README.md").read_text(encoding="utf-8")
     assert RPM_ENV_VAR in readme, f"{RPM_ENV_VAR} is undocumented in bench/README.md"
     assert str(DEFAULT_RPM) in readme, f"the default ({DEFAULT_RPM}) is undocumented"
+    assert "lowered from 20" in readme, (
+        "the README must say why the default is what it is: it was lowered after a "
+        "real run throttled at 20 rpm"
+    )
     print("  [PASS] --rpm parses flag, then environment, then the documented default")
 
 
@@ -644,9 +689,18 @@ def test_one_budget_governs_every_remote_arm():
     # The LEGO arms used to fall back to an auto-selected, unpaced provider.
     with scoped_env(NAN_API_KEY="sk-test"):
         offline_arms, _ = build_arm_configs(build_parser().parse_args(["--offline"]), _engine())
-    assert offline_arms["engram+pipeline"]["retriever"].provider.budget.rpm == 20, (
+    from rate_limit import DEFAULT_RPM
+
+    assert offline_arms["engram+pipeline"]["retriever"].provider.budget.rpm == DEFAULT_RPM, (
         "a LEGO arm without an explicit provider escapes the budget"
     )
+    # A throttle stops the run unless it is explicitly allowed to continue.
+    assert offline_arms["engram+pipeline"]["retriever"].provider.budget.continue_on_throttle is False
+    with scoped_env(NAN_API_KEY="sk-test"):
+        forcing_arms, _ = build_arm_configs(
+            build_parser().parse_args(["--continue-on-throttle"]), _engine()
+        )
+    assert forcing_arms["engram+pipeline"]["retriever"].provider.budget.continue_on_throttle is True
     print("  [PASS] one budget governs every remote arm")
 
 
@@ -723,49 +777,68 @@ def test_a_429_is_recorded_never_swallowed():
     """A throttled run is not a measurement, so it must not look like one."""
     import urllib.error
 
-    from rate_limit import RequestBudget
+    from rate_limit import RequestBudget, RequestThrottled
     from run_benchmark import PacedNaNProvider
-
-    budget = RequestBudget(rpm=0)  # off: this test observes counting, not pacing
-    provider = PacedNaNProvider(budget=budget)
 
     def throttled(method, path, body, *, base_url, api_key, capability):
         raise urllib.error.HTTPError(base_url + path, 429, "Too Many Requests", {}, None)
 
+    def failed(method, path, body, *, base_url, api_key, capability):
+        raise urllib.error.HTTPError(base_url + path, 500, "Server Error", {}, None)
+
+    def call(provider, capability="rerank"):
+        return provider._request(
+            "POST",
+            "/x",
+            {},
+            base_url="https://api.nan.builders/v1",
+            api_key="k",
+            capability=capability,
+        )
+
+    # Default: the first 429 is counted, raised, and ends the run.
+    budget = RequestBudget(rpm=0)  # off: this test observes counting, not pacing
+    provider = PacedNaNProvider(budget=budget)
     provider._send = throttled
+    try:
+        call(provider)
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 429
+    else:
+        raise AssertionError("a 429 must not be swallowed")
+    assert budget.throttles == {"rerank": 1}, f"unexpected counts: {budget.throttles}"
+    try:
+        call(provider)
+    except RequestThrottled:
+        pass
+    else:
+        raise AssertionError("a halted budget sent another request")
+    assert budget.throttles == {"rerank": 1}, "a request that was not sent was counted"
+
+    # Per-capability counts only accumulate when the run was allowed to continue.
+    forcing = RequestBudget(rpm=0, continue_on_throttle=True)
+    forcing_provider = PacedNaNProvider(budget=forcing)
+    forcing_provider._send = throttled
     for capability in ("embed", "rerank", "rerank"):
         try:
-            provider._request(
-                "POST",
-                "/x",
-                {},
-                base_url="https://api.nan.builders/v1",
-                api_key="k",
-                capability=capability,
-            )
+            call(forcing_provider, capability)
         except urllib.error.HTTPError as exc:
             assert exc.code == 429
         else:
             raise AssertionError("a 429 must not be swallowed")
-
-    assert budget.throttles == {"embed": 1, "rerank": 2}, f"unexpected counts: {budget.throttles}"
-    assert budget.total == 3, budget.total
-    assert provider.max_retries == 0, (
+    assert forcing.throttles == {"embed": 1, "rerank": 2}, forcing.throttles
+    assert forcing.total == 3, forcing.total
+    assert forcing_provider.max_retries == 0, (
         "the bench must not retry a throttle: the retry hides the 429 and spends the shared budget"
     )
 
-    def failed(method, path, body, *, base_url, api_key, capability):
-        raise urllib.error.HTTPError(base_url + path, 500, "Server Error", {}, None)
-
-    provider._send = failed
+    forcing_provider._send = failed
     try:
-        provider._request(
-            "POST", "/x", {}, base_url="https://api.nan.builders/v1", api_key="k", capability="rerank"
-        )
+        call(forcing_provider)
     except urllib.error.HTTPError:
         pass
-    assert budget.total == 3, "a 500 is a failure, not a throttle"
-    print("  [PASS] a 429 is counted per capability and re-raised")
+    assert forcing.total == 3, "a 500 is a failure, not a throttle"
+    print("  [PASS] a 429 is counted, re-raised and (by default) ends the run")
 
 
 def test_throttling_reaches_the_summary_the_json_and_the_ab_table():
@@ -823,6 +896,7 @@ def test_throttling_reaches_the_summary_the_json_and_the_ab_table():
     assert report["throttling"] == {
         "rpm": 6,
         "total": 3,
+        "continued": False,
         "arms": {
             "semantic": {"rerank": 2},
             "semantic-b": {"embed": 1},
@@ -1187,12 +1261,16 @@ def test_main_records_the_cost_and_publishes_only_a_clean_run():
                 assert clean["estimate"]["rerank_requests"] > 0, clean.get("estimate")
                 assert clean["metadata"]["rpm"] == 0
 
-                # Same run, one arm throttled: it must not overwrite what published.
+                # Same run, one arm throttled: it must not overwrite what published,
+                # and it must stop instead of collecting more violations.
                 throttle_arm["name"] = "semantic"
                 sys.argv = ["run_benchmark.py", "--rpm", "0"]
                 with contextlib.redirect_stdout(io.StringIO()) as out:
-                    assert rb.main() == 0
+                    assert rb.main() == rb.EXIT_THROTTLED, (
+                        "a throttled run reported success"
+                    )
                 assert "throttle:" in out.getvalue(), out.getvalue()
+                assert "abort" in out.getvalue().lower(), out.getvalue()
                 assert (Path(tmp) / "scratch-summary.json").exists(), (
                     "a throttled run overwrote the published artifact"
                 )
@@ -1213,6 +1291,152 @@ def test_main_records_the_cost_and_publishes_only_a_clean_run():
                 rb.bootstrap_metrics,
             ) = saved
     print("  [PASS] artifacts carry the cost; a throttled run publishes nothing")
+
+
+def test_the_budget_halts_after_the_first_429():
+    """Counting a violation while continuing to violate is not respect for a budget."""
+    import urllib.error
+
+    from rate_limit import RequestBudget, RequestThrottled
+    from run_benchmark import PacedNaNProvider
+
+    budget = RequestBudget(rpm=0)
+    provider = PacedNaNProvider(budget=budget)
+    sent = []
+
+    def throttles_second(method, path, body, *, base_url, api_key, capability):
+        sent.append(capability)
+        if len(sent) == 2:
+            raise urllib.error.HTTPError(base_url + path, 429, "Too Many Requests", {}, None)
+        return {"ok": True}
+
+    provider._send = throttles_second
+    outcomes = []
+    for _ in range(4):
+        try:
+            provider._request(
+                "POST",
+                "/x",
+                {},
+                base_url="https://api.nan.builders/v1",
+                api_key="k",
+                capability="rerank",
+            )
+            outcomes.append("sent")
+        except (urllib.error.HTTPError, RequestThrottled) as exc:
+            outcomes.append(type(exc).__name__)
+
+    assert sent == ["rerank", "rerank"], f"requests issued after the first 429: {sent}"
+    assert budget.requests == {"rerank": 2}, budget.requests
+    assert budget.throttles == {"rerank": 1}, budget.throttles
+    assert budget.halted is True
+    assert outcomes == ["sent", "HTTPError", "RequestThrottled", "RequestThrottled"], outcomes
+
+    # The only way to keep sending is to say so.
+    forced = RequestBudget(rpm=0, continue_on_throttle=True)
+    forcing = PacedNaNProvider(budget=forced)
+    attempts = []
+
+    def always_throttles(method, path, body, *, base_url, api_key, capability):
+        attempts.append(capability)
+        raise urllib.error.HTTPError(base_url + path, 429, "Too Many Requests", {}, None)
+
+    forcing._send = always_throttles
+    for _ in range(3):
+        try:
+            forcing._request(
+                "POST", "/x", {}, base_url="https://api.nan.builders/v1", api_key="k",
+                capability="rerank",
+            )
+        except urllib.error.HTTPError:
+            pass
+    assert len(attempts) == 3, attempts
+    assert forced.throttles == {"rerank": 3}, forced.throttles
+    assert forced.halted is False
+    print("  [PASS] the budget halts after the first 429")
+
+
+def test_main_aborts_the_run_on_the_first_429():
+    """The first 429 ends the run: scratch artifacts, an explanation, its own code."""
+    import run_benchmark as rb
+
+    calls = []
+
+    def fake_run_arm(arm, retriever, query, candidates, top_k):
+        calls.append((arm, query))
+        budget = getattr(getattr(retriever, "provider", None), "budget", None)
+        if budget is not None:
+            budget.note_request("rerank", paced=True)
+            if arm == "semantic":
+                budget.note_throttle("rerank")
+        return [1], 1.0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        with stubbed_main(tmp, fake_run_arm) as stub:
+            stub.argv = ["run_benchmark.py", "--rpm", "0"]
+            with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://api.nan.builders/v1"):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    rc = stub.result()
+
+        text = out.getvalue()
+        assert rc == rb.EXIT_THROTTLED == 3, f"a throttled run must not report success: {rc}"
+        # keyword and semantic ran for the first query; nothing after the 429 did.
+        assert [arm for arm, _ in calls] == ["keyword", "semantic"], calls
+        assert not (Path(tmp) / "summary.json").exists(), "a throttled run published"
+        scratch = json.loads((Path(tmp) / "scratch-summary.json").read_text(encoding="utf-8"))
+        assert scratch["aborted"] == {
+            "reason": "throttled",
+            "queries_completed": 0,
+            "queries_attempted": 1,
+            "queries_total": 75,
+        }, scratch["aborted"]
+        assert scratch["throttling"]["total"] == 1, scratch["throttling"]
+        assert scratch["throttling"]["continued"] is False
+        assert "abort" in text.lower() and "not a measurement" in text, text
+    print("  [PASS] the first 429 ends the run")
+
+
+def test_continue_on_throttle_is_opt_in_and_still_not_a_measurement():
+    """Forcing the run must not launder it into evidence."""
+    import run_benchmark as rb
+    from aggregate_runs import aggregate
+
+    calls = []
+
+    def fake_run_arm(arm, retriever, query, candidates, top_k):
+        calls.append((arm, query))
+        budget = getattr(getattr(retriever, "provider", None), "budget", None)
+        if budget is not None:
+            budget.note_request("rerank", paced=True)
+            if arm == "semantic":
+                budget.note_throttle("rerank")
+        return [1], 1.0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        with stubbed_main(tmp, fake_run_arm) as stub:
+            stub.argv = ["run_benchmark.py", "--rpm", "0", "--continue-on-throttle"]
+            with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://api.nan.builders/v1"):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    rc = stub.result()
+
+        assert rc == rb.EXIT_THROTTLED, "a throttled run is never a success, forced or not"
+        assert len(calls) == 5 * 75, f"the forced run did not finish: {len(calls)} calls"
+        assert not (Path(tmp) / "summary.json").exists(), "a forced throttled run published"
+        scratch = json.loads((Path(tmp) / "scratch-summary.json").read_text(encoding="utf-8"))
+        assert "aborted" not in scratch, "a forced run must not claim it was aborted"
+        assert scratch["throttling"]["total"] > 0
+        assert scratch["throttling"]["continued"] is True
+        assert "throttle:" in out.getvalue(), out.getvalue()
+
+        # The guard still refuses it, and --force is still the only way in.
+        try:
+            aggregate([scratch])
+        except ValueError as exc:
+            assert "429" in str(exc), exc
+        else:
+            raise AssertionError("the aggregate folded a forced throttled run into a distribution")
+        assert aggregate([scratch], force=True)["throttled"] == [(1, scratch["throttling"]["total"])]
+    print("  [PASS] continuing past a throttle is opt-in and stays non-evidence")
 
 
 def test_aggregate_drops_an_arm_or_metric_missing_from_a_run():
@@ -1267,6 +1491,9 @@ if __name__ == "__main__":
         test_the_estimate_gates_a_run_that_exceeds_the_window()
         test_dry_run_prints_the_plan_and_spends_nothing()
         test_main_records_the_cost_and_publishes_only_a_clean_run()
+        test_the_budget_halts_after_the_first_429()
+        test_main_aborts_the_run_on_the_first_429()
+        test_continue_on_throttle_is_opt_in_and_still_not_a_measurement()
         print("All bench tests passed.")
     except Exception:
         import traceback

@@ -19,6 +19,9 @@ Two consequences, both acted on:
   well below the documented cap, because the machine shares the account with a human. The flag, the
   environment variable and the default value are listed in
   [bench/README.md](../bench/README.md#request-budget-the-bench-must-not-throttle-its-own-owner).
+  The default was **lowered from 20 rpm to 10** after a real run paced at 20 still collected 23 × 429:
+  the rest of the account was spending the same key. The rate is not a guess about the cap, it is a
+  consequence of having measured what the account actually had left.
 - **Loopback is exempt, by URL host only.** A local endpoint has no shared budget, and pacing it
   would add artificial delay to the latency the harness is measuring. Detection is `localhost`,
   `*.localhost` and loopback addresses — never a product name, never DNS.
@@ -35,15 +38,23 @@ so the rerank count — not the embeddings count — is what determines whether 
 
 A `429` does not mean "this query was slow". It means the row was computed while the remote side was
 refusing work, so its quality and latency describe the throttle, not the method. The harness
-therefore treats a throttle as a result, not a nuisance:
+therefore treats a throttle as a **stop**, not a nuisance:
 
+- the first `429` ends the run: every later request is refused before it is built, so a violation is
+  counted once instead of being recommitted for the rest of the pass. The run writes scratch
+  artifacts plus an `aborted` block (reason, queries completed and attempted), prints an explanation
+  and exits with code **3** — never `0`. Counting violations while continuing to violate is exactly
+  the behaviour this rule removes;
 - each `429` is counted per arm and per capability (`embed` / `rerank`), and the bench does **not**
-  retry it — a retry spends more of the budget that was just refused and hides the event;
+  retry it — a retry spends more of the budget that is just refused and hides the event;
+- continuing is opt-in (`--continue-on-throttle`) for the rare deliberate case. A continued run is
+  still not evidence: status `3`, scratch artifacts only, `throttling.continued: true`;
 - the count is printed, written into the JSON artifacts under `throttling`, and shown as a
   `429 responses` row in the A/B table, so an unthrottled column of zeros is a statement too;
 - the observed cost is written next to it, per arm and per capability, under `requests`, so the next
   run's plan can be checked against what the last one actually spent;
-- a throttled run writes `results/scratch.*` and never overwrites the committed `latest.*` evidence;
+- a throttled run writes `results/scratch.*` and never overwrites the committed `latest.*` or `ab.*`
+  evidence;
 - `bench/aggregate_runs.py` refuses to fold a throttled run into a distribution. `--force` folds it in
   anyway and the warning stays in the output, so a forced average can never be mistaken for evidence.
 
@@ -54,7 +65,8 @@ A number reaches a decision only when all of these hold:
 1. **The full, unflagged recipe** — every arm, the default rerank depth, one corpus and one query set.
    Subsets, depth experiments and A/B runs write `ab.*` or `scratch.*` and leave the committed
    evidence alone.
-2. **No `429` in the run.** Check `throttling.total` in the JSON, not the absence of visible failures.
+2. **No `429` in the run, and exit code `0`.** Check `throttling.total` in the JSON, not the absence of
+   visible failures; a run that exits `3` is throttled and never publishable.
 3. **Repeated, not repeated until it looks good.** One run is a point estimate; the harness is not
    bit-for-bit reproducible because the ranking depends on a remote rerank call. Three runs become a
    median with a min–max spread, and the spread is reported with the median.

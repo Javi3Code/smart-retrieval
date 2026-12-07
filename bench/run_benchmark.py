@@ -30,12 +30,15 @@ Usage:
         --embed-model-b qwen3-embedding        # A/B of two embedding endpoints
     python3 bench/run_benchmark.py --arms semantic,semantic-b --rerank-depth 10
                                                # measure one rerank-depth change
-    python3 bench/run_benchmark.py --rpm 10    # quieter still: slower, but the owner
+    python3 bench/run_benchmark.py --rpm 5     # quieter still: slower, but the owner
                                                # keeps their share of the account budget
 
-    Remote calls are paced at 20 requests/minute by default (--rpm or
-    NAN_BENCH_RPM); loopback endpoints are never paced, and any 429 that still
-    happens is counted per arm and makes the run unpublishable.
+    Remote calls are paced at 10 requests/minute by default (--rpm or
+    NAN_BENCH_RPM); loopback endpoints are never paced. The first 429 ends the
+    run: later requests are refused before they are sent, scratch artifacts are
+    written with the throttle report, and the exit code is EXIT_THROTTLED (3).
+    --continue-on-throttle is the explicit way to keep going, and it still leaves
+    the run unpublishable.
 """
 
 from __future__ import annotations
@@ -69,6 +72,7 @@ from rate_limit import (
     MAX_MINUTES_ENV_VAR,
     RPM_ENV_VAR,
     RequestBudget,
+    RequestThrottled,
     endpoint_host,
     is_loopback_endpoint,
     make_bucket,
@@ -87,6 +91,11 @@ AB_ARMS = (SEMANTIC_ARM, SECOND_EMBED_ARM)
 # The module's documented default. A run at this depth is the published recipe;
 # any other depth is an experiment and must not overwrite the committed evidence.
 DEFAULT_RERANK_DEPTH = 20
+
+# A run that saw a 429 is not a measurement, whether it stopped at the first one
+# or continued under --continue-on-throttle. Its own exit code, so a script can
+# tell "throttled" from "failed" from "clean".
+EXIT_THROTTLED = 3
 
 # Deliberately small: enough to stop "the/and/de/la" from carrying a match,
 # not a tuned IR pipeline. The baseline should be ordinary, not sabotaged or
@@ -342,6 +351,13 @@ class PacedNaNProvider(NaNProvider):
         api_key: Optional[str],
         capability: str,
     ) -> Dict[str, Any]:
+        if self.budget.halted:
+            # Raised *before* the request is built: a run that was refused once
+            # must not keep spending the budget to find out it is still refused.
+            raise RequestThrottled(
+                f"{capability} request not sent: the remote answered 429 and this run "
+                "does not continue past a throttle (--continue-on-throttle overrides)"
+            )
         if not api_key:
             # No credential means no request: the provider raises before it builds
             # one, and counting it here would inflate the run's cost with calls it
@@ -481,9 +497,15 @@ def build_arm_configs(args: argparse.Namespace, engine: EngramEngine):
     # to the column that hit it instead of being pooled into an anonymous total.
     rpm = resolve_rpm(args)
     bucket = make_bucket(rpm)
+    continue_past_throttle = bool(getattr(args, "continue_on_throttle", False))
+
+    def new_budget() -> RequestBudget:
+        return RequestBudget(
+            rpm=rpm, bucket=bucket, continue_on_throttle=continue_past_throttle
+        )
 
     def new_provider() -> PacedNaNProvider:
-        return PacedNaNProvider(budget=RequestBudget(rpm=rpm, bucket=bucket))
+        return PacedNaNProvider(budget=new_budget())
 
     arm_configs: dict[str, object] = {
         "keyword": {"retriever": SmartRetrieval(provider=KeywordProvider())}
@@ -519,9 +541,7 @@ def build_arm_configs(args: argparse.Namespace, engine: EngramEngine):
                 "second embedding endpoint not measured"
             )
         else:
-            provider_b = provider_with_embed_endpoint(
-                **second, budget=RequestBudget(rpm=rpm, bucket=bucket)
-            )
+            provider_b = provider_with_embed_endpoint(**second, budget=new_budget())
             if not provider_b.is_available():
                 print(
                     "warning: second embedding endpoint has no credential "
@@ -617,13 +637,24 @@ def throttling_report(arm_configs: dict, rpm: int) -> dict:
     """
     arms: Dict[str, Dict[str, int]] = {}
     total = 0
+    continued = False
     for arm, config in arm_configs.items():
         budget = retriever_budget(config["retriever"])
         if budget is None:
             continue
         arms[arm] = dict(budget.throttles)
         total += budget.total
-    return {"rpm": rpm, "total": total, "arms": arms}
+        continued = continued or budget.continue_on_throttle
+    return {"rpm": rpm, "total": total, "continued": continued, "arms": arms}
+
+
+def run_was_halted(arm_configs: dict) -> bool:
+    """Whether any arm must stop sending because the run already saw a 429."""
+    for config in arm_configs.values():
+        budget = retriever_budget(config["retriever"])
+        if budget is not None and budget.halted:
+            return True
+    return False
 
 
 def requests_report(arm_configs: dict, rpm: int) -> dict:
@@ -1037,6 +1068,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="start even when the estimate exceeds --max-minutes",
     )
+    parser.add_argument(
+        "--continue-on-throttle",
+        action="store_true",
+        help="keep going after a 429 instead of aborting; the run is still recorded "
+        "as not-a-measurement (scratch artifacts, refused by the aggregate)",
+    )
     # One knob per run: a before/after of the rerank window is two invocations
     # with different values, never two edits to the module.
     parser.add_argument(
@@ -1142,7 +1179,8 @@ def main() -> int:
         )
 
     rows: list[dict] = []
-    for q in queries:
+    aborted_at: Optional[int] = None
+    for index, q in enumerate(queries):
         candidates = build_candidates(corpus, q["query"])
         for arm_name, config in arm_configs.items():
             retriever = config["retriever"]
@@ -1158,21 +1196,42 @@ def main() -> int:
                     }
                 )
                 print(f"  ! {arm_name}: {type(exc).__name__}: {exc}")
-                continue
-            row = {
-                "arm": arm_name,
-                "query": q["query"],
-                "class": q["class"],
-                "relevant": q["relevant_ids"],
-                "retrieved": ids,
-                "latency_ms": latency,
-                "error": None,
-            }
-            for name, fn in METRICS.items():
-                # (relevant, retrieved) -- order matters; swapped args silently
-                # divide by the corpus size instead of the target count.
-                row[name] = fn(q["relevant_ids"], ids)
-            rows.append(row)
+            else:
+                row = {
+                    "arm": arm_name,
+                    "query": q["query"],
+                    "class": q["class"],
+                    "relevant": q["relevant_ids"],
+                    "retrieved": ids,
+                    "latency_ms": latency,
+                    "error": None,
+                }
+                for name, fn in METRICS.items():
+                    # (relevant, retrieved) -- order matters; swapped args silently
+                    # divide by the corpus size instead of the target count.
+                    row[name] = fn(q["relevant_ids"], ids)
+                rows.append(row)
+
+            # The first 429 ends the run. Counting a violation while continuing to
+            # violate is not respect for a shared budget: no further request is
+            # issued (the provider refuses to build one) and no further query is
+            # attempted.
+            if run_was_halted(arm_configs):
+                aborted_at = index
+                break
+        if aborted_at is not None:
+            break
+
+    aborted = (
+        None
+        if aborted_at is None
+        else {
+            "reason": "throttled",
+            "queries_completed": aborted_at,
+            "queries_attempted": aborted_at + 1,
+            "queries_total": len(queries),
+        }
+    )
 
     # Calculate Engram Stage Ceiling (recall@40)
     # Two different things, kept apart on purpose:
@@ -1207,6 +1266,8 @@ def main() -> int:
     # estimated is visible instead of inferred.
     report["requests"] = requests_report(arm_configs, rpm)
     report["estimate"] = estimate
+    if aborted is not None:
+        report["aborted"] = aborted
     observed = report["requests"]
     print(
         f"requests: {observed['requests']} ({observed['embed_requests']} embed + "
@@ -1215,6 +1276,14 @@ def main() -> int:
     notice = throttle_notice(report)
     if notice:
         print(notice)
+    if aborted is not None:
+        print(
+            f"abort: the remote answered 429 during query {aborted['queries_attempted']} "
+            f"of {aborted['queries_total']} ({aborted['queries_completed']} completed). "
+            "No further request was sent. A throttled run is not a measurement, so only "
+            "scratch artifacts were written: lower --rpm (or wait for the shared budget "
+            "to clear) and re-run; --continue-on-throttle keeps going anyway."
+        )
     # A throttled run is not a measurement, so it may not overwrite the published
     # ablation or the committed A/B evidence; results_slug_for() decides that here
     # and nowhere else.
@@ -1267,7 +1336,9 @@ def main() -> int:
         else:
             print("note: subset run -> committed evidence in latest.*/summary.json was left untouched")
     print(render_markdown(report))
-    return 0
+    # Throttled, forced or aborted, the run is not a measurement: its exit code
+    # must not read as success either.
+    return EXIT_THROTTLED if report["throttling"]["total"] else 0
 
 
 def render_ab_comparison(ab: dict) -> list[str]:

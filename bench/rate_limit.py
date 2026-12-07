@@ -19,8 +19,9 @@ So four things, and nothing else:
 * **Count.** Every request is counted per capability (``embed`` / ``rerank``) and
   per arm, so the runner can price a run before it starts and report what it
   actually cost afterwards.
-* **Count throttles.** Every ``429`` that still happens is counted per
-  capability, per arm, so the run can report it instead of publishing it.
+* **Stop on a throttle.** The first ``429`` halts the run: every later request
+  raises ``RequestThrottled`` without being sent, so counting a violation never
+  means continuing to commit it. Continuing is a flag, not a default.
 
 Nothing here sleeps in tests: the clock and the sleep function are injected.
 """
@@ -34,10 +35,11 @@ from typing import Any, Callable, Dict, Optional
 from urllib.parse import urlsplit
 
 # The documented cap is 60 requests/minute per API key, shared with everything
-# else the account is doing. A third of it leaves the human room to work while a
-# 75-query, four-arm run is in flight, and costs ~15 minutes for ~300 remote
-# calls instead of minutes of being throttled.
-DEFAULT_RPM = 20
+# else the account is doing. This was 20 and a real run still collected 23 x 429
+# (the rest of the account was using the budget too), so the default is now a
+# sixth of the cap: the run leaves ~50 requests/minute to the human and takes the
+# slow lane. A rate that only looks safe is what produced the incident.
+DEFAULT_RPM = 10
 
 # Read by the bench only (the provider never looks at it), named like the other
 # benchmark-only knobs this harness already resolves.
@@ -83,6 +85,14 @@ def is_loopback_endpoint(url: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+class RequestThrottled(RuntimeError):
+    """A request that was *not* sent, because the run already saw a 429.
+
+    Raised instead of returning so a halted run cannot look like a slow one: the
+    call sites see an error, the run stops, and no further HTTP request is made.
+    """
 
 
 class NullBucket:
@@ -162,9 +172,18 @@ class RequestBudget:
     number of arms.
     """
 
-    def __init__(self, rpm: Optional[float] = None, *, bucket: Any = None):
+    def __init__(
+        self,
+        rpm: Optional[float] = None,
+        *,
+        bucket: Any = None,
+        continue_on_throttle: bool = False,
+    ):
         self.rpm = DEFAULT_RPM if rpm is None else rpm
         self.bucket = bucket if bucket is not None else make_bucket(self.rpm)
+        # Off by default: a 429 ends the run. Only an explicit flag lets a run
+        # keep spending a budget the remote has already refused.
+        self.continue_on_throttle = continue_on_throttle
         self.throttles: Dict[str, int] = {}
         # Every HTTP request this arm made, and how many of them were paced.
         # ``embed`` and ``rerank`` are counted apart because the reranker is one
@@ -186,6 +205,11 @@ class RequestBudget:
     @property
     def total(self) -> int:
         return sum(self.throttles.values())
+
+    @property
+    def halted(self) -> bool:
+        """Whether this arm must stop sending because a 429 was seen."""
+        return bool(self.throttles) and not self.continue_on_throttle
 
     @property
     def request_total(self) -> int:
