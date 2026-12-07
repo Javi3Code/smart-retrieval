@@ -70,10 +70,14 @@ file carries the same split as `embedBaseUrl`, `embedModel`, `rerankBaseUrl` and
 the single schema and the single conversion, so the two routes cannot drift. `null` means "emit nothing",
 so the capability falls back exactly as if the variable were unset.
 
-The bridge refuses what does not belong in a settings file: a credential-shaped key (there is no
-`embedApiKey`, and any `*apiKey*`, `*token*` or `*secret*` name is rejected), and a URL that is not
-`http(s)` with a host or that carries user info. Both fail with a `Validation Error` naming the setting
-and a non-zero exit, which the plugin reports instead of loading on defaults.
+The bridge refuses what does not belong in a settings file. A **credential-shaped name** is rejected: an
+`api_key` / `api-key` / `apikey` spelling, an exact or snake/kebab segment `token`, `secret`, `password`,
+`passwd` (`NAN_EMBED_API_KEY`, `embed_api_key`, `db_password`), or a camelCase name whose trailing word is
+one of those (`embedApiKey`, `accessToken`, `dbPassword`). A name that merely *contains* the word as a
+prefix or an inflection is not a credential — `maxTokens` and `tokenBudget` fail as the unknown keys they
+are, which is the truthful reason. A URL must also be `http(s)` with a host and must not carry user info.
+Both refusals exit non-zero with a `Validation Error` naming the setting, which the plugin reports instead
+of loading on defaults.
 
 ## Embedding cache
 Embeddings are content-addressed (SHA-256 of the provider fingerprint + text) and persist across processes. The fingerprint covers everything that changes the vector space — provider, embed model and embed base URL — so changing `NAN_EMBED_MODEL` or `NAN_EMBED_BASE_URL` starts a fresh set of entries instead of reusing vectors from the old model, while changing the rerank endpoint invalidates nothing, because rerank produces no vectors; nothing can go stale, and no TTL is needed. With `NAN_CACHE_PATH` unset the server keeps them at `~/.engram/smart-retrieval/embeddings.json` (the same state directory telemetry uses); set `NAN_CACHE_PATH=/some/file.json` to put them elsewhere, or to `-` / `off` to disable the disk cache entirely so the store is in-memory only for that process. Saves are atomic (written aside and renamed into place) and never raise, so a concurrent reader never sees a truncated file; a missing parent directory is created, and an unreadable or corrupt cache file is treated as empty, so a damaged cache costs one re-embedding instead of a failed search.

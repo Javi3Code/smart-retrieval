@@ -59,15 +59,53 @@ SCHEMA = {
 # A key belongs in the environment, never in a repo-adjacent settings file.
 FORBIDDEN_KEYS = {"apiKey", "apikey", "api_key", "NAN_API_KEY", "token", "secret"}
 
-# The explicit set above cannot cover the prefixed variants that a
-# per-capability setting invites (`embedApiKey`, `NAN_EMBED_API_KEY`,
-# `rerank_token`), so a credential-shaped name is refused whatever precedes it.
-# Configuration only: no endpoint key may open a hole for its own credential.
-FORBIDDEN_KEY_PATTERN = re.compile(r"api[_-]?key|token|secret|passw", re.IGNORECASE)
+# The explicit set cannot cover the prefixed variants a per-capability setting
+# invites (`embedApiKey`, `NAN_EMBED_API_KEY`, `db_password`), so the rule looks
+# at the *shape* of the name instead of trying to anticipate every prefix.
+#
+# Refused as a credential:
+#   - an exact name, or a snake/kebab/all-lowercase *segment*: `token`,
+#     `secret`, `password`, `passwd`, `api_key`, `api-key`, `apikey`,
+#     `NAN_EMBED_API_KEY`;
+#   - a camelCase name whose **trailing** word is one of those singular words:
+#     `apiKey`, `embedApiKey`, `accessToken`, `rerankToken`, `dbPassword`.
+#
+# Deliberately NOT a credential, because it is a limit and not a secret, and a
+# false credential message would hide the true reason (the key does not exist)
+# while permanently blocking a legitimate future setting: `maxTokens`,
+# `tokenBudget`, `tokensPerMinute`, `max_tokens`.
+CREDENTIAL_WORDS = frozenset({"token", "secret", "password", "passwd"})
+# `apikey` with any separator or case removed, plus the bare words above.
+CREDENTIAL_WHOLE_NAMES = CREDENTIAL_WORDS | {"apikey"}
+CREDENTIAL_TRAILING_WORDS = (
+    "Key",
+    "Token",
+    "Secret",
+    "Password",
+    "Passwd",
+)
 
 
 def is_forbidden_key(key: str) -> bool:
-    return key in FORBIDDEN_KEYS or FORBIDDEN_KEY_PATTERN.search(key) is not None
+    if key in FORBIDDEN_KEYS:
+        return True
+
+    if re.search(r"[_\-]", key) or key.islower():
+        # snake_case, kebab-case or a single lowercase word: the credential word
+        # must be a whole segment, never a substring, so `max_tokens` stays an
+        # ordinary unknown key.
+        segments = [s for s in re.split(r"[^a-z0-9]+", key.lower()) if s]
+        if any(segment in CREDENTIAL_WORDS for segment in segments):
+            return True
+        if any(
+            segments[i] == "api" and segments[i + 1] == "key"
+            for i in range(len(segments) - 1)
+        ):
+            return True
+        return re.sub(r"[^a-z0-9]", "", key.lower()) in CREDENTIAL_WHOLE_NAMES
+
+    # camelCase / PascalCase: only the trailing word names the credential.
+    return key.endswith(CREDENTIAL_TRAILING_WORDS)
 
 
 def validate_url(key: str, value: str) -> None:

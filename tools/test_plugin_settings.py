@@ -1,6 +1,7 @@
 import subprocess
 import json
 import os
+import sys
 import tempfile
 import unittest
 
@@ -244,6 +245,87 @@ class TestSplitEndpointSettings(unittest.TestCase):
             shipped = json.load(f)
         for key in self.NEW_KEYS:
             self.assertIn(key, shipped)
+
+
+class TestCredentialKeyShapes(unittest.TestCase):
+    """The settings file refuses a *credential-shaped name*, not every name that
+    happens to contain the word.
+
+    A false credential message is worse than an unknown-key message: it states a
+    reason that is not true and hides the real one (the key does not exist), and
+    it would permanently block any future legitimate limit whose name carries the
+    word `token`.
+    """
+
+    CREDENTIAL_SHAPED = (
+        # exact and snake/kebab segment matches
+        "apiKey",
+        "apikey",
+        "api_key",
+        "api-key",
+        "NAN_API_KEY",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "NAN_EMBED_API_KEY",
+        "embed_api_key",
+        "embed-api-key",
+        "embed_token",
+        "rerank_token",
+        "db_password",
+        # camelCase whose trailing word is the credential word
+        "embedApiKey",
+        "rerankApiKey",
+        "embedAccessKey",
+        "accessToken",
+        "rerankToken",
+        "embedSecret",
+        "dbPassword",
+    )
+
+    # A limit, not a secret: the credential word is a prefix or an inflection.
+    NON_CREDENTIAL = (
+        "maxTokens",
+        "tokenBudget",
+        "tokensPerMinute",
+        "max_tokens",
+        "tokensPerChunk",
+        "tokenBudgetMs",
+    )
+
+    def test_credential_shaped_names_are_refused_as_credentials(self):
+        for key in self.CREDENTIAL_SHAPED:
+            with self.subTest(key=key):
+                result = run_bridge(json.dumps({key: "sk-not-a-real-key"}))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Validation Error", result.stderr)
+                self.assertIn("not allowed in the settings file", result.stderr)
+                self.assertIn("NAN_API_KEY", result.stderr)
+                self.assertNotIn("Unknown setting", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_non_credential_token_names_get_the_unknown_setting_error(self):
+        for key in self.NON_CREDENTIAL:
+            with self.subTest(key=key):
+                result = run_bridge(json.dumps({key: 512}))
+                # Still refused — the key does not exist — but for the true reason.
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Validation Error", result.stderr)
+                self.assertIn("Unknown setting", result.stderr)
+                self.assertIn(key, result.stderr)
+                self.assertNotIn("not allowed in the settings file", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_every_key_in_the_schema_passes_credential_detection(self):
+        # The narrowing must not reject a supported key: the schema is the set of
+        # names the detector may never flag.
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        import settings_bridge
+
+        for key in settings_bridge.SCHEMA:
+            with self.subTest(key=key):
+                self.assertFalse(settings_bridge.is_forbidden_key(key))
 
 
 if __name__ == "__main__":
