@@ -467,6 +467,124 @@ def test_ab_section_reaches_the_report_only_when_both_arms_ran():
     print("  [PASS] A/B section reaches the report only with both arms")
 
 
+def test_rerank_depth_flag_reaches_both_semantic_arms():
+    """A depth experiment must be one run with one depth, not two edits apart.
+
+    The default is the module's documented 20, so an unflagged run is the run we
+    already publish; a flag has to move both embedding arms together, or the A/B
+    would compare two pipelines instead of two endpoints.
+    """
+    from run_benchmark import build_arm_configs, build_parser
+
+    with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://embed-a.invalid/v1"):
+        default_args = build_parser().parse_args(
+            ["--embed-base-url-b", "http://127.0.0.1:9999/v1", "--embed-model-b", "model-b"]
+        )
+        default_arms, _ = build_arm_configs(default_args, _engine())
+        assert default_arms["semantic"]["retriever"].rerank_depth == 20
+        assert default_arms["semantic-b"]["retriever"].rerank_depth == 20
+
+        args = build_parser().parse_args(
+            [
+                "--rerank-depth",
+                "7",
+                "--embed-base-url-b",
+                "http://127.0.0.1:9999/v1",
+                "--embed-model-b",
+                "model-b",
+            ]
+        )
+        arms, _ = build_arm_configs(args, _engine())
+
+    assert arms["semantic"]["retriever"].rerank_depth == 7
+    assert arms["semantic-b"]["retriever"].rerank_depth == 7
+    # The LEGO arms reuse the same pipeline; leaving them at the default would
+    # make one run report two depths under one flag.
+    assert arms["engram+pipeline"]["retriever"].smart_retrieval.rerank_depth == 7
+    print("  [PASS] rerank depth reaches every semantic arm")
+
+
+def test_rerank_depth_experiment_never_overwrites_published_evidence():
+    """A non-default depth is an experiment, so it must not publish latest.*."""
+    from run_benchmark import build_parser, is_publishing_run
+
+    with scoped_env(NAN_API_KEY="sk-test"):
+        full_run = build_parser().parse_args([])
+        assert is_publishing_run(full_run, {"keyword", "semantic"}) is True
+
+        depth_run = build_parser().parse_args(["--rerank-depth", "10"])
+        assert is_publishing_run(depth_run, {"keyword", "semantic"}) is False, (
+            "a depth experiment overwrote the committed ablation"
+        )
+
+        subset_run = build_parser().parse_args(["--arms", "semantic"])
+        assert is_publishing_run(subset_run, {"keyword", "semantic"}) is False
+
+        ab_run = build_parser().parse_args(["--embed-base-url-b", "http://127.0.0.1:9999/v1"])
+        assert is_publishing_run(ab_run, {"keyword", "semantic", "semantic-b"}) is False
+
+        offline_run = build_parser().parse_args(["--offline"])
+        assert is_publishing_run(offline_run, {"keyword"}) is False
+    print("  [PASS] depth experiments do not publish committed evidence")
+
+
+def test_aggregate_reports_median_and_spread_across_runs():
+    """Three runs are a distribution, not three point estimates to pick from."""
+    from aggregate_runs import aggregate, render_markdown
+
+    def report(recall1, p50, arm="semantic"):
+        return {
+            "ab_comparison": {
+                "arms": {
+                    arm: {
+                        "queries": 75,
+                        "recall@1": recall1,
+                        "latency_p50_ms": p50,
+                    }
+                }
+            }
+        }
+
+    runs = [report(0.60, 400.0), report(0.70, 500.0), report(0.80, 600.0)]
+    agg = aggregate(runs)
+
+    assert agg["runs"] == 3
+    recall = agg["arms"]["semantic"]["recall@1"]
+    assert recall["values"] == [0.60, 0.70, 0.80], recall
+    assert recall["median"] == 0.70, recall
+    assert recall["min"] == 0.60 and recall["max"] == 0.80, recall
+    lat = agg["arms"]["semantic"]["latency_p50_ms"]
+    assert (lat["median"], lat["min"], lat["max"]) == (500.0, 400.0, 600.0), lat
+
+    table = "\n".join(render_markdown(agg))
+    assert "0.700" in table, table
+    assert "0.600" in table and "0.800" in table, table
+    assert "3 runs" in table or "Runs: 3" in table, table
+    print("  [PASS] repeated runs aggregate to median and min-max spread")
+
+
+def test_aggregate_drops_an_arm_or_metric_missing_from_a_run():
+    """A distribution over different things is not a distribution."""
+    from aggregate_runs import aggregate
+
+    runs = [
+        {"arms": {"semantic": {"recall@1": 0.6, "mrr@10": 0.7}}},
+        {"arms": {"semantic": {"recall@1": 0.7}}},
+        {"arms": {"semantic": {"recall@1": 0.8}, "semantic-b": {"recall@1": 0.5}}},
+    ]
+    agg = aggregate(runs)
+
+    assert agg["runs"] == 3
+    assert agg["arms"]["semantic"]["recall@1"]["values"] == [0.6, 0.7, 0.8]
+    assert "mrr@10" not in agg["arms"]["semantic"], (
+        "a metric missing from a run is not a spread"
+    )
+    assert "semantic-b" not in agg["arms"], (
+        "an arm missing from runs must not be presented"
+    )
+    print("  [PASS] incomplete arms and metrics are dropped, not averaged")
+
+
 if __name__ == "__main__":
     # Runner last, so every test above is defined before it is called.
     try:

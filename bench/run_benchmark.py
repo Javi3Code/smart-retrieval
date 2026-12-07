@@ -28,6 +28,8 @@ Usage:
     python3 bench/run_benchmark.py --arms engram,keyword  # ablation
     python3 bench/run_benchmark.py --embed-base-url-b http://127.0.0.1:8000/v1 \
         --embed-model-b qwen3-embedding        # A/B of two embedding endpoints
+    python3 bench/run_benchmark.py --arms semantic,semantic-b --rerank-depth 10
+                                               # measure one rerank-depth change
 """
 
 from __future__ import annotations
@@ -62,6 +64,10 @@ TOKEN_RE = re.compile(r"[a-z0-9_]+")
 SEMANTIC_ARM = "semantic"
 SECOND_EMBED_ARM = "semantic-b"
 AB_ARMS = (SEMANTIC_ARM, SECOND_EMBED_ARM)
+
+# The module's documented default. A run at this depth is the published recipe;
+# any other depth is an experiment and must not overwrite the committed evidence.
+DEFAULT_RERANK_DEPTH = 20
 
 # Deliberately small: enough to stop "the/and/de/la" from carrying a match,
 # not a tuned IR pipeline. The baseline should be ordinary, not sabotaged or
@@ -332,21 +338,31 @@ def second_embed_endpoint(args: argparse.Namespace) -> Optional[dict]:
     return {"base_url": base_url, "model": model, "api_key": api_key}
 
 
-def build_semantic_retriever(provider, fusion_name: Optional[str]) -> SmartRetrieval:
+def build_semantic_retriever(
+    provider, fusion_name: Optional[str], rerank_depth: int = DEFAULT_RERANK_DEPTH
+) -> SmartRetrieval:
     """The semantic arm for *provider*, with the fusion the run asked for.
 
     One recipe for both embedding endpoints: if the two sides fused
-    differently, the A/B would report the fusion as the difference.
+    differently, the A/B would report the fusion as the difference. The rerank
+    depth is shared for the same reason -- a depth experiment moves both sides
+    together, so the endpoint stays the only difference in the A/B.
     """
     if fusion_name == "keyword":
         return SmartRetrieval(provider=KeywordProvider())
     if fusion_name == "weighted":
-        return SmartRetrieval(provider=provider, fusion=WeightedFusion())
+        return SmartRetrieval(
+            provider=provider, fusion=WeightedFusion(), rerank_depth=rerank_depth
+        )
     if fusion_name == "rrf":
-        return SmartRetrieval(provider=provider, fusion=RRFFusion())
+        return SmartRetrieval(
+            provider=provider, fusion=RRFFusion(), rerank_depth=rerank_depth
+        )
     if fusion_name == "gated":
-        return SmartRetrieval(provider=provider, fusion=GatedFusion(RRFFusion()))
-    return SmartRetrieval(provider=provider)
+        return SmartRetrieval(
+            provider=provider, fusion=GatedFusion(RRFFusion()), rerank_depth=rerank_depth
+        )
+    return SmartRetrieval(provider=provider, rerank_depth=rerank_depth)
 
 
 def build_arm_configs(args: argparse.Namespace, engine: EngramEngine):
@@ -373,7 +389,9 @@ def build_arm_configs(args: argparse.Namespace, engine: EngramEngine):
             print("warning: NaN provider reported unavailable -> semantic arm skipped")
         else:
             arm_configs[SEMANTIC_ARM] = {
-                "retriever": build_semantic_retriever(provider, args.fusion)
+                "retriever": build_semantic_retriever(
+                    provider, args.fusion, args.rerank_depth
+                )
             }
 
     second = second_embed_endpoint(args)
@@ -396,7 +414,9 @@ def build_arm_configs(args: argparse.Namespace, engine: EngramEngine):
                     "(set NAN_EMBED_API_KEY_B) -> arm 'semantic-b' skipped"
                 )
             else:
-                retriever_b = build_semantic_retriever(provider_b, args.fusion)
+                retriever_b = build_semantic_retriever(
+                    provider_b, args.fusion, args.rerank_depth
+                )
                 # Two columns over one endpoint would look like a result and be
                 # none: say so instead of printing a delta of zero.
                 if (
@@ -421,6 +441,7 @@ def build_arm_configs(args: argparse.Namespace, engine: EngramEngine):
                 mode="engram+vectors",
                 provider=provider,
                 fusion=WeightedFusion(w_keyword=0.0, w_semantic=1.0, w_rerank=0.0),
+                rerank_depth=args.rerank_depth,
             )
         }
 
@@ -430,6 +451,7 @@ def build_arm_configs(args: argparse.Namespace, engine: EngramEngine):
                 engine,
                 mode="engram+pipeline",
                 provider=provider,
+                rerank_depth=args.rerank_depth,
             )
         }
 
@@ -473,13 +495,16 @@ class LegoRetriever:
         engine: EngramEngine,
         mode: str,
         provider: Optional[Any] = None,
-        fusion: Optional[Any] = None
+        fusion: Optional[Any] = None,
+        rerank_depth: int = DEFAULT_RERANK_DEPTH,
     ):
         self.engine = engine
         self.mode = mode # "engram", "engram+vectors", "engram+pipeline"
         self.provider = provider
         self.fusion = fusion
-        self.smart_retrieval = SmartRetrieval(provider=provider, fusion=fusion)
+        self.smart_retrieval = SmartRetrieval(
+            provider=provider, fusion=fusion, rerank_depth=rerank_depth
+        )
 
     def smart_search(self, query: str, keyword_results: Optional[List[Dict[str, Any]]] = None, top_k: Optional[int] = None) -> List[Dict[str, Any]]:
         k = top_k or 10
@@ -651,6 +676,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--offline", action="store_true", help="keyword arm only")
     parser.add_argument("--fusion", choices=["keyword", "weighted", "rrf", "gated"], help="fusion strategy")
     parser.add_argument("--arms", help="comma-separated list of arms to run")
+    # One knob per run: a before/after of the rerank window is two invocations
+    # with different values, never two edits to the module.
+    parser.add_argument(
+        "--rerank-depth",
+        type=int,
+        default=DEFAULT_RERANK_DEPTH,
+        metavar="N",
+        help=f"how many candidates the reranker sees per query "
+        f"(default: {DEFAULT_RERANK_DEPTH}); any other value is an experiment and "
+        "does not overwrite the committed ablation",
+    )
     # Second embeddings endpoint for the A/B. The variables mirror the provider's
     # own vocabulary with a `_B` suffix; only the bench reads them.
     parser.add_argument(
@@ -665,6 +701,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="embeddings model for the second semantic arm (default: $NAN_EMBED_MODEL_B)",
     )
     return parser
+
+
+def is_publishing_run(args: argparse.Namespace, all_arms) -> bool:
+    """Whether this run may overwrite the committed ablation evidence.
+
+    Publishing needs the full, unflagged recipe: not ``--offline``, no ``--arms``
+    subset, no second embedding endpoint, and the default rerank depth. A depth
+    experiment is a measurement of a change under consideration, and letting it
+    replace ``latest.*`` would publish an experiment as the baseline.
+    """
+    if args.offline or args.arms:
+        return False
+    if SECOND_EMBED_ARM in all_arms:
+        return False
+    return args.rerank_depth == DEFAULT_RERANK_DEPTH
 
 
 def main() -> int:
@@ -702,9 +753,9 @@ def main() -> int:
     # arm" is not enough: publishing requires the full, unflagged run. An A/B
     # run adds an arm, which is an experiment, not the published ablation.
     ab_run = SECOND_EMBED_ARM in all_arms
-    publish = (not args.offline) and (not args.arms) and (not ab_run)
+    publish = is_publishing_run(args, all_arms)
 
-    print(f"corpus={len(corpus)} queries={len(queries)} arms={list(arm_configs.keys())} top_k={args.top_k} fusion={args.fusion}")
+    print(f"corpus={len(corpus)} queries={len(queries)} arms={list(arm_configs.keys())} top_k={args.top_k} fusion={args.fusion} rerank_depth={args.rerank_depth}")
 
     rows: list[dict] = []
     for q in queries:
@@ -771,6 +822,7 @@ def main() -> int:
         "top_k": args.top_k,
         "offline": args.offline,
         "fusion": args.fusion,
+        "rerank_depth": args.rerank_depth,
         "classes": {
             cls: sum(1 for q in queries if q["class"] == cls)
             for cls in class_names
@@ -864,6 +916,10 @@ def render_markdown(report: dict) -> str:
     )
     if meta.get("fusion"):
         out.append(f"Fusion strategy: **{meta['fusion']}**")
+    out.append(
+        f"Rerank depth: **{meta.get('rerank_depth', DEFAULT_RERANK_DEPTH)}** "
+        "(candidates sent to the reranker per query)"
+    )
     out.append("")
     out.append("Both arms rank the **same candidate pool** with the same keyword scores; only the ranking differs.")
     out.append("")
